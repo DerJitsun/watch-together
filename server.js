@@ -1,11 +1,20 @@
+require('dotenv').config({ quiet: true });
+
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const express = require('express');
 const { Server } = require('socket.io');
+const {
+  isSupabaseConfigured,
+  supabaseAuth,
+  supabaseAdmin,
+  createStatelessAuthClient
+} = require('./db');
 
 const app = express();
 app.set('trust proxy', 1);
+app.use(express.json({ limit: '16kb' }));
 
 const server = http.createServer(app);
 const io = new Server(server);
@@ -15,12 +24,25 @@ const HOST = '0.0.0.0';
 const ALLOWED_SPEEDS = [0.5, 1, 1.25, 1.5, 2];
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ALLOWED_RTC_CHANNELS = ['voice', 'screen'];
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-// In-memory state (no database):
+if (!isSupabaseConfigured) {
+  console.warn(
+    '[WatchTogether] Warning: SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, or SUPABASE_SECRET_KEY is not set. ' +
+      'Server started in guest-only in-memory mode (account/DB endpoints return HTTP 503).'
+  );
+}
+
+// In-memory real-time room state (fast sync; guests never touch Supabase):
 // rooms: roomCode -> {
 //   code,
+//   title,
+//   ownerId,
+//   isSaved,
 //   hostId,
-//   participants: Map<socketId, { id, name, role }>,
+//   participants: Map<socketId, { id, userId, isGuest, plan, name, role }>,
 //   state: { videoType, videoUrl, isPlaying, timestamp, playbackRate, lastUpdatedAt },
 //   voiceUsers: Map<socketId, { muted: boolean, hostMuted: boolean }>,
 //   screenSharerId: string | null
@@ -29,12 +51,261 @@ const ALLOWED_RTC_CHANNELS = ['voice', 'screen'];
 const rooms = new Map();
 const socketToRoom = new Map();
 
-// Lightweight health check endpoint for Render
+// ==================== LIGHTWEIGHT IN-MEMORY RATE LIMITER ====================
+const rateBuckets = new Map();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of rateBuckets.entries()) {
+    if (now >= entry.resetAt) {
+      rateBuckets.delete(key);
+    }
+  }
+}, 60_000);
+
+function checkRateLimit(bucketKey, windowMs, maxRequests) {
+  const now = Date.now();
+  const existing = rateBuckets.get(bucketKey);
+  if (!existing || now >= existing.resetAt) {
+    rateBuckets.set(bucketKey, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (existing.count >= maxRequests) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+function createExpressRateLimiter({ prefix, windowMs, maxRequests, message }) {
+  return (req, res, next) => {
+    const actorKey = req.profile?.id || req.ip || 'unknown';
+    const allowed = checkRateLimit(`${prefix}:${actorKey}`, windowMs, maxRequests);
+    if (!allowed) {
+      res.status(429).json({
+        error: message || 'Too many requests. Please wait a moment and try again.'
+      });
+      return;
+    }
+    next();
+  };
+}
+
+const authRateLimiter = createExpressRateLimiter({
+  prefix: 'auth',
+  windowMs: 60_000,
+  maxRequests: 15,
+  message: 'Too many authentication attempts. Please wait a minute and try again.'
+});
+
+const reportRateLimiter = createExpressRateLimiter({
+  prefix: 'report',
+  windowMs: 5 * 60_000,
+  maxRequests: 5,
+  message: 'Report limit reached. Please wait a few minutes before submitting another report.'
+});
+
+// ==================== SANITIZATION & VALIDATION HELPERS ====================
+function stripControlChars(str) {
+  return String(str || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
+}
+
+function sanitizeName(rawName, fallback = 'Guest') {
+  const cleaned = stripControlChars(rawName).slice(0, 24);
+  return cleaned || fallback;
+}
+
+function sanitizeRoomTitle(rawTitle, fallback = 'Watch Party') {
+  const cleaned = stripControlChars(rawTitle).slice(0, 60);
+  return cleaned || fallback;
+}
+
+function validateHttpUrl(rawUrl) {
+  const cleaned = stripControlChars(rawUrl);
+  if (!cleaned) return { ok: true, url: '' };
+  if (cleaned.length > 500) {
+    return { ok: false, error: 'Video URL must be 500 characters or fewer.' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return { ok: false, error: 'Please enter a valid http:// or https:// URL.' };
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    return { ok: false, error: 'Video URL must start with http:// or https://.' };
+  }
+  return { ok: true, url: cleaned };
+}
+
+function classifyVideoUrl(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    const isYt =
+      host === 'youtu.be' ||
+      host === 'youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'music.youtube.com' ||
+      host === 'youtube-nocookie.com';
+    return {
+      videoType: isYt ? 'youtube' : 'html5',
+      videoUrl: url
+    };
+  } catch {
+    return null;
+  }
+}
+
+function serializeSession(session) {
+  if (!session) return null;
+  return {
+    access_token: session.access_token,
+    refresh_token: session.refresh_token,
+    expires_at: session.expires_at,
+    expires_in: session.expires_in
+  };
+}
+
+// ==================== SUPABASE AUTH & BAN VERIFICATION ====================
+async function checkUserBanStatus(userId, roomCode = null) {
+  if (!isSupabaseConfigured || !supabaseAdmin || !userId) {
+    return { isGloballyBanned: false, isRoomBanned: false };
+  }
+
+  const { data: banRows, error } = await supabaseAdmin
+    .from('bans')
+    .select('room_code, expires_at')
+    .eq('user_id', userId);
+
+  if (error || !Array.isArray(banRows)) {
+    return { isGloballyBanned: false, isRoomBanned: false };
+  }
+
+  const now = Date.now();
+  const activeBans = banRows.filter(
+    (b) => !b.expires_at || new Date(b.expires_at).getTime() > now
+  );
+
+  const isGloballyBanned = activeBans.some((b) => b.room_code === null);
+  const isRoomBanned = roomCode
+    ? activeBans.some((b) => b.room_code === roomCode)
+    : false;
+
+  return { isGloballyBanned, isRoomBanned };
+}
+
+async function ensureAndLoadProfile(authUser) {
+  if (!isSupabaseConfigured || !supabaseAdmin || !authUser?.id) return null;
+
+  const { data: existing } = await supabaseAdmin
+    .from('profiles')
+    .select('id, display_name, role, plan, is_banned, created_at')
+    .eq('id', authUser.id)
+    .maybeSingle();
+
+  if (existing) {
+    return existing;
+  }
+
+  // Fallback if auth user existed before schema trigger was applied
+  const fallbackName = sanitizeName(
+    authUser.user_metadata?.display_name || authUser.email?.split('@')[0],
+    'Member'
+  );
+
+  const { data: inserted } = await supabaseAdmin
+    .from('profiles')
+    .upsert(
+      {
+        id: authUser.id,
+        display_name: fallbackName,
+        role: 'user',
+        plan: 'free',
+        is_banned: false
+      },
+      { onConflict: 'id' }
+    )
+    .select('id, display_name, role, plan, is_banned, created_at')
+    .single();
+
+  return inserted || {
+    id: authUser.id,
+    display_name: fallbackName,
+    role: 'user',
+    plan: 'free',
+    is_banned: false
+  };
+}
+
+async function verifyTokenAndLoadAccount(accessToken) {
+  if (!isSupabaseConfigured || !supabaseAdmin || !accessToken) return null;
+
+  const { data, error } = await supabaseAdmin.auth.getUser(accessToken);
+  if (error || !data?.user) return null;
+
+  const profile = await ensureAndLoadProfile(data.user);
+  if (!profile) return null;
+
+  const { isGloballyBanned: hasGlobalBanRow } = await checkUserBanStatus(profile.id);
+  const isGloballyBanned = Boolean(profile.is_banned || hasGlobalBanRow);
+
+  return {
+    user: data.user,
+    profile,
+    isGloballyBanned
+  };
+}
+
+function extractBearerToken(req) {
+  const header = String(req.headers.authorization || '');
+  if (!header.toLowerCase().startsWith('bearer ')) return '';
+  return header.slice(7).trim();
+}
+
+function requireSupabase(req, res, next) {
+  if (!isSupabaseConfigured || !supabaseAuth || !supabaseAdmin) {
+    res.status(503).json({ error: 'Account features are not configured yet' });
+    return;
+  }
+  next();
+}
+
+async function requireAuth(req, res, next) {
+  if (!isSupabaseConfigured || !supabaseAdmin) {
+    res.status(503).json({ error: 'Account features are not configured yet' });
+    return;
+  }
+
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required. Please log in.' });
+    return;
+  }
+
+  try {
+    const verified = await verifyTokenAndLoadAccount(token);
+    if (!verified) {
+      res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
+      return;
+    }
+
+    req.accessToken = token;
+    req.authUser = verified.user;
+    req.profile = verified.profile;
+    req.isGloballyBanned = verified.isGloballyBanned;
+    next();
+  } catch {
+    res.status(500).json({ error: 'Unable to verify authentication session.' });
+  }
+}
+
+// ==================== CORE HEALTH & WEBRTC ICE ROUTES ====================
 app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'ok' });
 });
 
-// Phase 2 WebRTC ICE servers endpoint (STUN default + optional TURN via env vars)
 app.get('/api/ice-servers', (_req, res) => {
   const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
 
@@ -53,6 +324,386 @@ app.get('/api/ice-servers', (_req, res) => {
   res.status(200).json({ iceServers });
 });
 
+app.get('/api/auth/status', (_req, res) => {
+  res.status(200).json({ configured: isSupabaseConfigured });
+});
+
+// ==================== PHASE 3: AUTH REST ENDPOINTS ====================
+app.post('/api/auth/signup', requireSupabase, authRateLimiter, async (req, res) => {
+  const email = stripControlChars(req.body?.email).toLowerCase();
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const rawDisplayName = stripControlChars(req.body?.displayName);
+
+  if (!email || email.length > 160 || !EMAIL_REGEX.test(email)) {
+    res.status(400).json({ error: 'Please enter a valid email address.' });
+    return;
+  }
+  if (rawDisplayName.length < 1 || rawDisplayName.length > 24) {
+    res.status(400).json({ error: 'Display name must be between 1 and 24 characters.' });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    return;
+  }
+
+  try {
+    const authClient = createStatelessAuthClient();
+    const { data, error } = await authClient.auth.signUp({
+      email,
+      password,
+      options: {
+        data: { display_name: rawDisplayName }
+      }
+    });
+
+    if (error) {
+      const lowerMsg = String(error.message || '').toLowerCase();
+      if (error.status === 429 || lowerMsg.includes('rate limit')) {
+        res.status(429).json({
+          error:
+            'Supabase email rate limit reached. Please wait a minute before signing up again, or disable Confirm Email in Supabase Auth settings for development.'
+        });
+        return;
+      }
+      res.status(400).json({ error: error.message || 'Unable to sign up.' });
+      return;
+    }
+
+    if (data?.session && data?.user) {
+      const profile = await ensureAndLoadProfile(data.user);
+      res.status(201).json({
+        ok: true,
+        confirmationRequired: false,
+        session: serializeSession(data.session),
+        profile
+      });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      confirmationRequired: true,
+      message: 'Account created! Please check your email inbox to confirm your account before logging in.'
+    });
+  } catch {
+    res.status(500).json({ error: 'Unexpected error during sign-up.' });
+  }
+});
+
+app.post('/api/auth/login', requireSupabase, authRateLimiter, async (req, res) => {
+  const email = stripControlChars(req.body?.email).toLowerCase();
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!email || !password) {
+    res.status(400).json({ error: 'Email and password are required.' });
+    return;
+  }
+
+  try {
+    const authClient = createStatelessAuthClient();
+    const { data, error } = await authClient.auth.signInWithPassword({
+      email,
+      password
+    });
+
+    if (error || !data?.session || !data?.user) {
+      res.status(401).json({ error: error?.message || 'Invalid email or password.' });
+      return;
+    }
+
+    const profile = await ensureAndLoadProfile(data.user);
+    const { isGloballyBanned: hasGlobalBanRow } = await checkUserBanStatus(data.user.id);
+
+    if (profile?.is_banned || hasGlobalBanRow) {
+      res.status(403).json({
+        error: 'This account has been suspended and cannot sign in.'
+      });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      session: serializeSession(data.session),
+      profile
+    });
+  } catch {
+    res.status(500).json({ error: 'Unexpected error during login.' });
+  }
+});
+
+app.post('/api/auth/refresh', requireSupabase, authRateLimiter, async (req, res) => {
+  const refreshToken = stripControlChars(req.body?.refresh_token);
+  if (!refreshToken) {
+    res.status(400).json({ error: 'Missing refresh_token.' });
+    return;
+  }
+
+  try {
+    const authClient = createStatelessAuthClient();
+    const { data, error } = await authClient.auth.refreshSession({
+      refresh_token: refreshToken
+    });
+
+    if (error || !data?.session || !data?.user) {
+      res.status(401).json({ error: 'Session expired. Please log in again.' });
+      return;
+    }
+
+    const profile = await ensureAndLoadProfile(data.user);
+    const { isGloballyBanned: hasGlobalBanRow } = await checkUserBanStatus(data.user.id);
+
+    if (profile?.is_banned || hasGlobalBanRow) {
+      res.status(403).json({ error: 'This account has been suspended.' });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      session: serializeSession(data.session),
+      profile
+    });
+  } catch {
+    res.status(500).json({ error: 'Unable to refresh session.' });
+  }
+});
+
+app.post('/api/auth/logout', async (req, res) => {
+  const token = extractBearerToken(req) || stripControlChars(req.body?.access_token);
+  if (token && isSupabaseConfigured && supabaseAdmin) {
+    try {
+      await supabaseAdmin.auth.admin.signOut(token);
+    } catch {
+      // Best-effort token revocation
+    }
+  }
+  res.status(200).json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  res.status(200).json({
+    profile: req.profile,
+    isGloballyBanned: req.isGloballyBanned
+  });
+});
+
+// ==================== PHASE 3: SAVED ROOMS REST ENDPOINTS ====================
+app.get('/api/rooms/mine', requireAuth, async (req, res) => {
+  if (req.isGloballyBanned) {
+    res.status(403).json({ error: 'Account is suspended.' });
+    return;
+  }
+
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('rooms')
+      .select('code, title, default_video_url, is_private, last_active_at, created_at')
+      .eq('owner_id', req.profile.id)
+      .order('last_active_at', { ascending: false });
+
+    if (error) {
+      res.status(500).json({ error: 'Could not load saved rooms.' });
+      return;
+    }
+
+    const enriched = (data || []).map((r) => {
+      const liveRoom = rooms.get(r.code);
+      return {
+        ...r,
+        isLive: Boolean(liveRoom),
+        liveParticipantCount: liveRoom ? liveRoom.participants.size : 0
+      };
+    });
+
+    res.status(200).json({ rooms: enriched });
+  } catch {
+    res.status(500).json({ error: 'Unexpected error loading saved rooms.' });
+  }
+});
+
+app.patch('/api/rooms/:code', requireAuth, async (req, res) => {
+  if (req.isGloballyBanned) {
+    res.status(403).json({ error: 'Account is suspended.' });
+    return;
+  }
+
+  const code = stripControlChars(req.params.code).toUpperCase();
+  if (!/^[A-Z0-9]{6}$/.test(code)) {
+    res.status(400).json({ error: 'Invalid 6-character room code.' });
+    return;
+  }
+
+  try {
+    const { data: existing, error: fetchErr } = await supabaseAdmin
+      .from('rooms')
+      .select('code, owner_id, title, default_video_url, is_private')
+      .eq('code', code)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      res.status(404).json({ error: 'Saved room not found.' });
+      return;
+    }
+
+    if (existing.owner_id !== req.profile.id) {
+      res.status(403).json({ error: 'Only the room owner can update this saved room.' });
+      return;
+    }
+
+    const updates = {};
+
+    if (req.body?.title !== undefined) {
+      const cleanTitle = stripControlChars(req.body.title);
+      if (cleanTitle.length === 0 || cleanTitle.length > 60) {
+        res.status(400).json({ error: 'Room title must be between 1 and 60 characters.' });
+        return;
+      }
+      updates.title = cleanTitle;
+    }
+
+    if (req.body?.default_video_url !== undefined) {
+      const urlCheck = validateHttpUrl(req.body.default_video_url);
+      if (!urlCheck.ok) {
+        res.status(400).json({ error: urlCheck.error });
+        return;
+      }
+      updates.default_video_url = urlCheck.url;
+    }
+
+    if (req.body?.is_private !== undefined) {
+      updates.is_private = Boolean(req.body.is_private);
+    }
+
+    const { data: updated, error: updateErr } = await supabaseAdmin
+      .from('rooms')
+      .update(updates)
+      .eq('code', code)
+      .eq('owner_id', req.profile.id)
+      .select('code, title, default_video_url, is_private, last_active_at, created_at')
+      .single();
+
+    if (updateErr || !updated) {
+      res.status(500).json({ error: 'Failed to update saved room.' });
+      return;
+    }
+
+    // Keep live room title synced if currently active in memory
+    const liveRoom = rooms.get(code);
+    if (liveRoom && updates.title) {
+      liveRoom.title = updates.title;
+    }
+
+    res.status(200).json({ ok: true, room: updated });
+  } catch {
+    res.status(500).json({ error: 'Unexpected error updating saved room.' });
+  }
+});
+
+app.delete('/api/rooms/:code', requireAuth, async (req, res) => {
+  const code = stripControlChars(req.params.code).toUpperCase();
+  if (!/^[A-Z0-9]{6}$/.test(code)) {
+    res.status(400).json({ error: 'Invalid 6-character room code.' });
+    return;
+  }
+
+  try {
+    const { data: existing } = await supabaseAdmin
+      .from('rooms')
+      .select('code, owner_id')
+      .eq('code', code)
+      .maybeSingle();
+
+    if (!existing) {
+      res.status(404).json({ error: 'Saved room not found.' });
+      return;
+    }
+
+    if (existing.owner_id !== req.profile.id) {
+      res.status(403).json({ error: 'Only the room owner can delete this saved room.' });
+      return;
+    }
+
+    const { error: delErr } = await supabaseAdmin
+      .from('rooms')
+      .delete()
+      .eq('code', code)
+      .eq('owner_id', req.profile.id);
+
+    if (delErr) {
+      res.status(500).json({ error: 'Failed to delete saved room.' });
+      return;
+    }
+
+    const liveRoom = rooms.get(code);
+    if (liveRoom) {
+      liveRoom.isSaved = false;
+    }
+
+    res.status(200).json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'Unexpected error deleting saved room.' });
+  }
+});
+
+// ==================== PHASE 3: MODERATION REPORTS ENDPOINT ====================
+app.post('/api/reports', requireAuth, reportRateLimiter, async (req, res) => {
+  if (req.isGloballyBanned) {
+    res.status(403).json({ error: 'Suspended accounts cannot submit reports.' });
+    return;
+  }
+
+  const roomCode = stripControlChars(req.body?.roomCode).toUpperCase();
+  const reason = stripControlChars(req.body?.reason);
+  const rawReportedUserId = stripControlChars(req.body?.reportedUserId);
+  const reportedDisplayName = stripControlChars(req.body?.reportedDisplayName).slice(0, 32);
+
+  if (!/^[A-Z0-9]{6}$/.test(roomCode)) {
+    res.status(400).json({ error: 'A valid 6-character room code is required.' });
+    return;
+  }
+
+  if (reason.length < 3 || reason.length > 300) {
+    res.status(400).json({ error: 'Report reason must be between 3 and 300 characters.' });
+    return;
+  }
+
+  let reportedUserId = null;
+  if (rawReportedUserId) {
+    if (!UUID_REGEX.test(rawReportedUserId)) {
+      res.status(400).json({ error: 'Invalid reportedUserId format.' });
+      return;
+    }
+    if (rawReportedUserId === req.profile.id) {
+      res.status(400).json({ error: 'You cannot submit a report against yourself.' });
+      return;
+    }
+    reportedUserId = rawReportedUserId;
+  }
+
+  try {
+    const { error } = await supabaseAdmin.from('reports').insert({
+      reporter_id: req.profile.id,
+      reported_user_id: reportedUserId,
+      reported_display_name: reportedDisplayName,
+      room_code: roomCode,
+      reason,
+      status: 'open'
+    });
+
+    if (error) {
+      res.status(500).json({ error: 'Could not save report. Ensure supabase/schema.sql has been applied.' });
+      return;
+    }
+
+    res.status(201).json({
+      ok: true,
+      message: 'Thank you — your report has been logged for moderation review.'
+    });
+  } catch {
+    res.status(500).json({ error: 'Unexpected error submitting report.' });
+  }
+});
+
 // Serve static frontend files from /public
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -61,39 +712,35 @@ app.get('/', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-/**
- * Generates a unique 6-character uppercase room code.
- */
-function generateRoomCode() {
-  let code = '';
-  do {
-    code = '';
+// ==================== IN-MEMORY ROOM HELPERS ====================
+async function generateUniqueRoomCode() {
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    let code = '';
     for (let i = 0; i < 6; i += 1) {
       const randomIndex = crypto.randomInt(0, CODE_CHARS.length);
       code += CODE_CHARS[randomIndex];
     }
-  } while (rooms.has(code));
-  return code;
+    if (rooms.has(code)) continue;
+
+    if (isSupabaseConfigured && supabaseAdmin) {
+      const { data: existingSaved } = await supabaseAdmin
+        .from('rooms')
+        .select('code')
+        .eq('code', code)
+        .maybeSingle();
+      if (existingSaved) continue;
+    }
+
+    return code;
+  }
+  throw new Error('Could not generate a unique room code');
 }
 
-/**
- * Cleans up a user-provided display name.
- */
-function sanitizeName(rawName) {
-  const cleaned = String(rawName || '')
-    .replace(/[\u0000-\u001F\u007F]/g, '')
-    .trim()
-    .slice(0, 24);
-  return cleaned || 'Guest';
-}
-
-/**
- * Creates a fresh default playback state object for a room.
- */
-function createInitialRoomState() {
+function createInitialRoomState(defaultVideoUrl = '') {
+  const classified = classifyVideoUrl(defaultVideoUrl);
   return {
-    videoType: 'none', // 'youtube' | 'html5' | 'none'
-    videoUrl: '',
+    videoType: classified ? classified.videoType : 'none',
+    videoUrl: classified ? classified.videoUrl : '',
     isPlaying: false,
     timestamp: 0,
     playbackRate: 1,
@@ -101,9 +748,6 @@ function createInitialRoomState() {
   };
 }
 
-/**
- * Calculates the live video playback position based on elapsed wall-clock time.
- */
 function getCurrentTimestamp(state) {
   if (!state.isPlaying || state.videoType === 'none') {
     return state.timestamp;
@@ -112,9 +756,6 @@ function getCurrentTimestamp(state) {
   return state.timestamp + elapsedSeconds * state.playbackRate;
 }
 
-/**
- * Returns a snapshot of the room state with an up-to-date elapsed timestamp.
- */
 function getSyncedStateSnapshot(state) {
   return {
     videoType: state.videoType,
@@ -126,16 +767,10 @@ function getSyncedStateSnapshot(state) {
   };
 }
 
-/**
- * Converts a room's participants Map into a plain array for clients.
- */
 function getParticipantsList(room) {
   return Array.from(room.participants.values());
 }
 
-/**
- * Serializes Phase 2 voice and screen-share state for clients.
- */
 function getMediaStateSnapshot(room) {
   const sharer = room.screenSharerId
     ? room.participants.get(room.screenSharerId)
@@ -152,18 +787,12 @@ function getMediaStateSnapshot(room) {
   };
 }
 
-/**
- * Checks whether a participant is allowed to control video playback or share screen.
- */
 function canControlPlayback(participant) {
   return Boolean(
     participant && (participant.role === 'host' || participant.role === 'cohost')
   );
 }
 
-/**
- * Formats seconds into M:SS or H:MM:SS for readable chat notifications.
- */
 function formatTimestamp(totalSeconds) {
   const safeSeconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
   const hours = Math.floor(safeSeconds / 3600);
@@ -176,9 +805,6 @@ function formatTimestamp(totalSeconds) {
   return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
-/**
- * Broadcasts a system message to the room chat (and optionally triggers a UI toast).
- */
 function sendSystemMessage(roomCode, text, showToast = false) {
   io.to(roomCode).emit('chatMessage', {
     id: crypto.randomUUID(),
@@ -189,9 +815,6 @@ function sendSystemMessage(roomCode, text, showToast = false) {
   });
 }
 
-/**
- * Looks up the room and participant record for an active socket.
- */
 function getSocketContext(socket) {
   const roomCode = socketToRoom.get(socket.id);
   if (!roomCode) return null;
@@ -208,10 +831,6 @@ function getSocketContext(socket) {
   return { room, participant };
 }
 
-/**
- * Removes a socket from its current room, cleans up voice/screen-share state,
- * transfers Host if needed, and deletes the room when the last participant leaves.
- */
 function removeSocketFromRoom(socket, options = { silent: false }) {
   const roomCode = socketToRoom.get(socket.id);
   if (!roomCode) return;
@@ -234,13 +853,12 @@ function removeSocketFromRoom(socket, options = { silent: false }) {
 
   room.participants.delete(socket.id);
 
-  // Delete room from memory when the last user leaves
+  // Delete in-memory room state when the last user leaves (saved DB row in public.rooms stays intact)
   if (room.participants.size === 0) {
     rooms.delete(roomCode);
     return;
   }
 
-  // Notify remaining peers to close WebRTC connections for this departing user
   if (wasInVoice) {
     io.to(roomCode).emit('voice-peer-left', { peerId: socket.id });
   }
@@ -257,7 +875,7 @@ function removeSocketFromRoom(socket, options = { silent: false }) {
     sendSystemMessage(roomCode, `${departing.name} left the room`);
   }
 
-  // Automatically transfer Host role to the next remaining user
+  // Live fallback Host transfer so active viewers aren't disrupted (public.rooms.owner_id stays intact)
   if (wasHost) {
     let nextHost = null;
     for (const candidate of room.participants.values()) {
@@ -282,57 +900,353 @@ function removeSocketFromRoom(socket, options = { silent: false }) {
   io.to(roomCode).emit('mediaStateUpdate', getMediaStateSnapshot(room));
 }
 
+/**
+ * Transfers live Host role back to the verified room owner when rejoining/reopening.
+ */
+function assignOwnerAsLiveHost(room, ownerSocketId) {
+  for (const member of room.participants.values()) {
+    if (member.id !== ownerSocketId && member.role === 'host') {
+      member.role = 'cohost';
+      io.to(member.id).emit('roleUpdated', { role: 'cohost' });
+    }
+  }
+  const ownerParticipant = room.participants.get(ownerSocketId);
+  if (ownerParticipant) {
+    ownerParticipant.role = 'host';
+  }
+  room.hostId = ownerSocketId;
+}
+
+// ==================== SOCKET.IO HANDSHAKE AUTH ====================
+async function hydrateSocketAuth(socket, rawToken) {
+  const guestAuth = {
+    isGuest: true,
+    userId: null,
+    profile: null,
+    isGloballyBanned: false
+  };
+
+  const token = stripControlChars(rawToken);
+  if (!token || !isSupabaseConfigured) {
+    socket.data.auth = guestAuth;
+    return guestAuth;
+  }
+
+  try {
+    const verified = await verifyTokenAndLoadAccount(token);
+    if (!verified) {
+      socket.data.auth = guestAuth;
+      return guestAuth;
+    }
+
+    socket.data.auth = {
+      isGuest: false,
+      userId: verified.profile.id,
+      profile: verified.profile,
+      isGloballyBanned: verified.isGloballyBanned
+    };
+    return socket.data.auth;
+  } catch {
+    socket.data.auth = guestAuth;
+    return guestAuth;
+  }
+}
+
+io.use(async (socket, next) => {
+  await hydrateSocketAuth(socket, socket.handshake?.auth?.accessToken);
+  next();
+});
+
 io.on('connection', (socket) => {
-  // 1. Create a new room
-  socket.on('createRoom', ({ displayName } = {}, callback) => {
-    removeSocketFromRoom(socket);
-
-    const code = generateRoomCode();
-    const name = sanitizeName(displayName);
-    const hostParticipant = {
-      id: socket.id,
-      name,
-      role: 'host'
-    };
-
-    const room = {
-      code,
-      hostId: socket.id,
-      participants: new Map([[socket.id, hostParticipant]]),
-      state: createInitialRoomState(),
-      voiceUsers: new Map(),
-      screenSharerId: null
-    };
-
-    rooms.set(code, room);
-    socketToRoom.set(socket.id, code);
-    socket.join(code);
-
+  // Allow client to sync updated JWT token after modal login/logout without page reload
+  socket.on('auth-sync', async ({ accessToken } = {}, callback) => {
+    const authState = await hydrateSocketAuth(socket, accessToken);
     if (typeof callback === 'function') {
       callback({
         ok: true,
-        roomCode: code,
-        selfId: socket.id,
-        role: 'host',
-        state: getSyncedStateSnapshot(room.state),
-        participants: getParticipantsList(room),
-        mediaState: getMediaStateSnapshot(room)
+        isGuest: authState.isGuest,
+        profile: authState.profile
       });
     }
-
-    sendSystemMessage(code, `${name} created room ${code}`);
   });
 
-  // 2. Join an existing room by 6-character code
-  socket.on('joinRoom', ({ roomCode, displayName } = {}, callback) => {
-    const normalizedCode = String(roomCode || '').trim().toUpperCase();
-    const room = rooms.get(normalizedCode);
+  // ==================== HYBRID CREATE ROOM (ACCOUNT REQUIRED) ====================
+  async function handleCreateRoom(payload = {}, callback) {
+    if (!isSupabaseConfigured || !supabaseAdmin) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          code: 'UNCONFIGURED',
+          error: 'Account features are not configured yet. Guests can join existing rooms by code.'
+        });
+      }
+      return;
+    }
+
+    // Re-check token if passed directly or use handshake auth
+    if (payload.accessToken) {
+      await hydrateSocketAuth(socket, payload.accessToken);
+    }
+
+    const auth = socket.data.auth;
+    if (!auth || auth.isGuest || !auth.profile) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          code: 'AUTH_REQUIRED',
+          error: 'Please log in or sign up to create and host a room.'
+        });
+      }
+      return;
+    }
+
+    const banCheck = await checkUserBanStatus(auth.userId);
+    if (auth.profile.is_banned || banCheck.isGloballyBanned) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          code: 'BANNED',
+          error: 'Your account is suspended and cannot create rooms.'
+        });
+      }
+      return;
+    }
+
+    const hostDisplayName = sanitizeName(
+      payload.displayName || auth.profile.display_name,
+      auth.profile.display_name || 'Host'
+    );
+
+    const requestedSavedCode = stripControlChars(payload.roomCode).toUpperCase();
+
+    try {
+      // Flow A: Reopen an existing saved room owned by this user
+      if (requestedSavedCode) {
+        const { data: savedRoom, error: savedErr } = await supabaseAdmin
+          .from('rooms')
+          .select('code, owner_id, title, default_video_url, is_private')
+          .eq('code', requestedSavedCode)
+          .maybeSingle();
+
+        if (savedErr || !savedRoom) {
+          if (typeof callback === 'function') {
+            callback({ ok: false, error: 'Saved room not found.' });
+          }
+          return;
+        }
+
+        if (savedRoom.owner_id !== auth.userId) {
+          if (typeof callback === 'function') {
+            callback({ ok: false, error: 'Only the room owner can reopen this saved room.' });
+          }
+          return;
+        }
+
+        await supabaseAdmin
+          .from('rooms')
+          .update({ last_active_at: new Date().toISOString() })
+          .eq('code', savedRoom.code)
+          .eq('owner_id', auth.userId);
+
+        removeSocketFromRoom(socket);
+
+        let room = rooms.get(savedRoom.code);
+        const ownerParticipant = {
+          id: socket.id,
+          userId: auth.userId,
+          isGuest: false,
+          plan: auth.profile.plan || 'free',
+          name: hostDisplayName,
+          role: 'host'
+        };
+
+        if (room) {
+          room.participants.set(socket.id, ownerParticipant);
+          assignOwnerAsLiveHost(room, socket.id);
+        } else {
+          room = {
+            code: savedRoom.code,
+            title: savedRoom.title,
+            ownerId: auth.userId,
+            isSaved: true,
+            hostId: socket.id,
+            participants: new Map([[socket.id, ownerParticipant]]),
+            state: createInitialRoomState(savedRoom.default_video_url),
+            voiceUsers: new Map(),
+            screenSharerId: null
+          };
+          rooms.set(savedRoom.code, room);
+        }
+
+        socketToRoom.set(socket.id, savedRoom.code);
+        socket.join(savedRoom.code);
+
+        if (typeof callback === 'function') {
+          callback({
+            ok: true,
+            roomCode: savedRoom.code,
+            roomTitle: room.title,
+            isSaved: true,
+            selfId: socket.id,
+            role: 'host',
+            state: getSyncedStateSnapshot(room.state),
+            participants: getParticipantsList(room),
+            mediaState: getMediaStateSnapshot(room)
+          });
+        }
+
+        io.to(savedRoom.code).emit('participantsUpdate', getParticipantsList(room));
+        sendSystemMessage(
+          savedRoom.code,
+          `${hostDisplayName} opened saved room "${room.title}"`,
+          true
+        );
+        return;
+      }
+
+      // Flow B: Create a brand-new room (optionally saved to public.rooms)
+      const saveRoom = Boolean(payload.saveRoom);
+      const roomTitle = sanitizeRoomTitle(payload.title, `${hostDisplayName}'s Room`);
+      const urlValidation = validateHttpUrl(payload.defaultVideoUrl || '');
+      if (!urlValidation.ok) {
+        if (typeof callback === 'function') {
+          callback({ ok: false, error: urlValidation.error });
+        }
+        return;
+      }
+
+      const code = await generateUniqueRoomCode();
+
+      if (saveRoom) {
+        const { error: insertErr } = await supabaseAdmin.from('rooms').insert({
+          code,
+          owner_id: auth.userId,
+          title: roomTitle,
+          default_video_url: urlValidation.url,
+          is_private: payload.isPrivate !== false,
+          last_active_at: new Date().toISOString()
+        });
+
+        if (insertErr) {
+          if (typeof callback === 'function') {
+            callback({
+              ok: false,
+              error: 'Could not save room in database. Verify supabase/schema.sql has been applied.'
+            });
+          }
+          return;
+        }
+      }
+
+      removeSocketFromRoom(socket);
+
+      const hostParticipant = {
+        id: socket.id,
+        userId: auth.userId,
+        isGuest: false,
+        plan: auth.profile.plan || 'free',
+        name: hostDisplayName,
+        role: 'host'
+      };
+
+      const room = {
+        code,
+        title: roomTitle,
+        ownerId: auth.userId,
+        isSaved: saveRoom,
+        hostId: socket.id,
+        participants: new Map([[socket.id, hostParticipant]]),
+        state: createInitialRoomState(urlValidation.url),
+        voiceUsers: new Map(),
+        screenSharerId: null
+      };
+
+      rooms.set(code, room);
+      socketToRoom.set(socket.id, code);
+      socket.join(code);
+
+      if (typeof callback === 'function') {
+        callback({
+          ok: true,
+          roomCode: code,
+          roomTitle: room.title,
+          isSaved: saveRoom,
+          selfId: socket.id,
+          role: 'host',
+          state: getSyncedStateSnapshot(room.state),
+          participants: getParticipantsList(room),
+          mediaState: getMediaStateSnapshot(room)
+        });
+      }
+
+      sendSystemMessage(code, `${hostDisplayName} created room ${code}`);
+    } catch {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Unexpected error creating room.' });
+      }
+    }
+  }
+
+  socket.on('create-room', handleCreateRoom);
+  socket.on('createRoom', handleCreateRoom);
+
+  // ==================== HYBRID JOIN ROOM (GUESTS ALLOWED) ====================
+  async function handleJoinRoom(payload = {}, callback) {
+    const normalizedCode = stripControlChars(payload.roomCode).toUpperCase();
+    if (!/^[A-Z0-9]{6}$/.test(normalizedCode)) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Please enter a valid 6-character room code.' });
+      }
+      return;
+    }
+
+    if (payload.accessToken) {
+      await hydrateSocketAuth(socket, payload.accessToken);
+    }
+
+    const auth = socket.data.auth;
+
+    // If user is signed in, enforce both global and room-specific bans
+    if (auth && !auth.isGuest && auth.userId) {
+      const banStatus = await checkUserBanStatus(auth.userId, normalizedCode);
+      if (auth.profile?.is_banned || banStatus.isGloballyBanned || banStatus.isRoomBanned) {
+        if (typeof callback === 'function') {
+          callback({
+            ok: false,
+            code: 'BANNED',
+            error: banStatus.isRoomBanned
+              ? 'You are banned from joining this room.'
+              : 'Your account is suspended.'
+          });
+        }
+        return;
+      }
+    }
+
+    let room = rooms.get(normalizedCode);
+
+    // If room is not currently live in memory, allow its signed-in owner to auto-open it via join link
+    if (!room && auth && !auth.isGuest && auth.userId && isSupabaseConfigured && supabaseAdmin) {
+      const { data: savedOwned } = await supabaseAdmin
+        .from('rooms')
+        .select('code, owner_id')
+        .eq('code', normalizedCode)
+        .maybeSingle();
+
+      if (savedOwned && savedOwned.owner_id === auth.userId) {
+        await handleCreateRoom(
+          { roomCode: normalizedCode, displayName: payload.displayName },
+          callback
+        );
+        return;
+      }
+    }
 
     if (!room) {
       if (typeof callback === 'function') {
         callback({
           ok: false,
-          error: 'Room not found. Check the 6-character room code or create a new room.'
+          error: 'Room not found or not currently active. Ask the Host to open the room first.'
         });
       }
       return;
@@ -340,14 +1254,38 @@ io.on('connection', (socket) => {
 
     removeSocketFromRoom(socket);
 
-    const name = sanitizeName(displayName);
-    const viewerParticipant = {
+    const name = sanitizeName(
+      payload.displayName || auth?.profile?.display_name,
+      auth?.profile?.display_name || 'Guest'
+    );
+
+    const isReturningOwner = Boolean(
+      auth && !auth.isGuest && auth.userId && room.ownerId && auth.userId === room.ownerId
+    );
+
+    const participant = {
       id: socket.id,
+      userId: auth && !auth.isGuest ? auth.userId : null,
+      isGuest: Boolean(!auth || auth.isGuest),
+      plan: auth?.profile?.plan || 'free',
       name,
-      role: 'viewer'
+      role: isReturningOwner ? 'host' : 'viewer'
     };
 
-    room.participants.set(socket.id, viewerParticipant);
+    room.participants.set(socket.id, participant);
+    if (isReturningOwner) {
+      assignOwnerAsLiveHost(room, socket.id);
+      if (room.isSaved && isSupabaseConfigured && supabaseAdmin) {
+        supabaseAdmin
+          .from('rooms')
+          .update({ last_active_at: new Date().toISOString() })
+          .eq('code', normalizedCode)
+          .eq('owner_id', auth.userId)
+          .then(() => {})
+          .catch(() => {});
+      }
+    }
+
     socketToRoom.set(socket.id, normalizedCode);
     socket.join(normalizedCode);
 
@@ -355,8 +1293,10 @@ io.on('connection', (socket) => {
       callback({
         ok: true,
         roomCode: normalizedCode,
+        roomTitle: room.title || '',
+        isSaved: Boolean(room.isSaved),
         selfId: socket.id,
-        role: 'viewer',
+        role: participant.role,
         state: getSyncedStateSnapshot(room.state),
         participants: getParticipantsList(room),
         mediaState: getMediaStateSnapshot(room)
@@ -365,15 +1305,23 @@ io.on('connection', (socket) => {
 
     io.to(normalizedCode).emit('participantsUpdate', getParticipantsList(room));
     io.to(normalizedCode).emit('mediaStateUpdate', getMediaStateSnapshot(room));
-    sendSystemMessage(normalizedCode, `${name} joined the room`, true);
+    sendSystemMessage(
+      normalizedCode,
+      isReturningOwner
+        ? `${name} rejoined and reclaimed Host`
+        : `${name} joined the room`,
+      true
+    );
 
-    // If someone is actively sharing their screen, prompt them to connect to this new viewer
     if (room.screenSharerId && room.screenSharerId !== socket.id) {
       io.to(room.screenSharerId).emit('screenshare-viewer-joined', {
         viewerId: socket.id
       });
     }
-  });
+  }
+
+  socket.on('join-room', handleJoinRoom);
+  socket.on('joinRoom', handleJoinRoom);
 
   // 3. Leave current room voluntarily
   socket.on('leaveRoom', () => {
@@ -407,7 +1355,7 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const trimmedUrl = String(videoUrl || '').trim();
+    const trimmedUrl = stripControlChars(videoUrl);
     if (!['youtube', 'html5'].includes(videoType) || !trimmedUrl) {
       if (typeof callback === 'function') {
         callback({ ok: false, error: 'Please provide a valid YouTube or direct video URL.' });
@@ -473,7 +1421,6 @@ io.on('connection', (socket) => {
     if (!ctx || !canControlPlayback(ctx.participant)) return;
     if (ctx.room.state.videoType === 'none') return;
 
-    // Avoid duplicate pause notifications if video naturally finishes
     if (ended && !ctx.room.state.isPlaying) return;
 
     const nextTimestamp =
@@ -567,7 +1514,6 @@ io.on('connection', (socket) => {
     io.to(target.id).emit('roleUpdated', { role: target.role });
     io.to(ctx.room.code).emit('participantsUpdate', getParticipantsList(ctx.room));
 
-    // If active screen sharer loses Co-Host permission, stop their share automatically
     if (target.role === 'viewer' && ctx.room.screenSharerId === target.id) {
       ctx.room.screenSharerId = null;
       io.to(ctx.room.code).emit('screenshare-stopped', {
@@ -641,7 +1587,7 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const cleanedText = String(text || '').trim().slice(0, 500);
+    const cleanedText = stripControlChars(text).slice(0, 500);
     if (!cleanedText) {
       if (typeof callback === 'function') {
         callback({ ok: false, error: 'Message cannot be empty.' });
@@ -720,7 +1666,6 @@ io.on('connection', (socket) => {
     const voiceRecord = ctx.room.voiceUsers.get(socket.id);
     if (!voiceRecord) return;
 
-    // Host force-mute cannot be overridden by viewer
     if (voiceRecord.hostMuted && !muted) {
       socket.emit('host-muted-you', { hostMuted: true });
       return;
@@ -781,7 +1726,6 @@ io.on('connection', (socket) => {
       }
     }
 
-    // Pause shared video playback on server so audio does not double up and timestamp is preserved
     if (ctx.room.state.isPlaying && ctx.room.state.videoType !== 'none') {
       ctx.room.state.timestamp = getCurrentTimestamp(ctx.room.state);
       ctx.room.state.isPlaying = false;
@@ -853,9 +1797,7 @@ io.on('connection', (socket) => {
     if (!ALLOWED_RTC_CHANNELS.includes(channel)) return;
     if (!ctx.room.participants.has(targetId)) return;
 
-    // Enforce that only the active screen sharer can originate screen offers
     if (channel === 'screen' && ctx.room.screenSharerId !== socket.id) return;
-    // Enforce that both peers are in voice for voice offers
     if (
       channel === 'voice' &&
       (!ctx.room.voiceUsers.has(socket.id) || !ctx.room.voiceUsers.has(targetId))

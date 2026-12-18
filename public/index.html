@@ -8,6 +8,45 @@
 </head>
 <body>
   <div class="app-shell">
+    <!-- ==================== LANDING TOP AUTH BAR ==================== -->
+    <header id="landing-topbar" class="landing-topbar">
+      <div class="topbar-brand">
+        <span class="brand-icon-sm" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="15" rx="3"></rect>
+            <polygon points="10 9 15 11.5 10 14 10 9" fill="currentColor"></polygon>
+          </svg>
+        </span>
+        <span class="brand-title-text">WatchTogether</span>
+        <span class="hybrid-pill">Guests join free</span>
+      </div>
+
+      <!-- Logged-out controls -->
+      <div id="auth-guest-bar" class="topbar-actions">
+        <button type="button" id="open-login-btn" class="btn btn-secondary btn-sm">
+          Log In
+        </button>
+        <button type="button" id="open-signup-btn" class="btn btn-primary btn-sm">
+          Sign Up
+        </button>
+      </div>
+
+      <!-- Logged-in controls -->
+      <div id="auth-user-bar" class="topbar-actions" hidden>
+        <span class="account-chip">
+          <span id="auth-user-name" class="account-name">Member</span>
+          <span id="auth-plan-badge" class="plan-badge plan-free">Free</span>
+        </span>
+        <button type="button" id="focus-saved-rooms-btn" class="btn btn-secondary btn-sm">
+          <span>Saved Rooms</span>
+          <span id="saved-rooms-count-pill" class="tab-count">0</span>
+        </button>
+        <button type="button" id="logout-btn" class="btn btn-ghost btn-sm">
+          Log Out
+        </button>
+      </div>
+    </header>
+
     <!-- ==================== LANDING VIEW ==================== -->
     <main id="landing-view" class="landing-view">
       <div class="landing-card">
@@ -31,6 +70,7 @@
           <input
             type="text"
             id="display-name-input"
+            name="displayName"
             maxlength="24"
             placeholder="e.g., Alex"
             autocomplete="nickname"
@@ -39,34 +79,101 @@
         </div>
 
         <div class="landing-actions-grid">
-          <!-- Create Room Box -->
-          <section class="action-box" aria-labelledby="create-heading">
-            <h2 id="create-heading">Start a New Room</h2>
-            <p>Create an instant private room as the Host and invite anyone with a link.</p>
-            <button type="button" id="create-room-btn" class="btn btn-primary btn-full">
-              Create Room
-            </button>
-          </section>
+          <!-- Left / Primary for Guests: Join Room Box (Zero login required) -->
+          <section class="action-box action-box-primary" aria-labelledby="join-heading">
+            <div>
+              <div class="box-title-row">
+                <h2 id="join-heading">Join a Room</h2>
+                <span class="guest-open-tag">No login needed</span>
+              </div>
+              <p class="box-desc">Have an invite link or 6-character code? Jump straight in as a guest or member.</p>
+            </div>
 
-          <!-- Join Room Box -->
-          <section class="action-box" aria-labelledby="join-heading">
-            <h2 id="join-heading">Join Existing Room</h2>
             <form id="join-room-form" class="join-form">
               <label for="room-code-input" class="sr-only">6-Character Room Code</label>
               <input
                 type="text"
                 id="room-code-input"
+                name="roomCode"
                 maxlength="6"
                 placeholder="6-CHAR CODE"
                 autocomplete="off"
+                autocorrect="off"
+                autocapitalize="characters"
                 spellcheck="false"
               >
-              <button type="submit" id="join-room-btn" class="btn btn-secondary btn-full">
+              <button type="submit" id="join-room-btn" class="btn btn-primary btn-full">
                 Join Room
               </button>
             </form>
           </section>
+
+          <!-- Right: Create & Host Room Box (Account Required) -->
+          <section class="action-box" aria-labelledby="create-heading">
+            <div>
+              <div class="box-title-row">
+                <h2 id="create-heading">Create &amp; Host</h2>
+                <span id="host-access-tag" class="host-req-tag">Account required</span>
+              </div>
+              <p class="box-desc">Host synced watch parties, delegate Co-Host controls, and save reusable room codes.</p>
+            </div>
+
+            <!-- Shown when signed out -->
+            <div id="create-locked-panel" class="create-locked-panel">
+              <p class="locked-note">Sign in required to create &amp; host rooms.</p>
+              <button type="button" id="create-signin-trigger-btn" class="btn btn-secondary btn-full">
+                Log In or Sign Up to Host
+              </button>
+            </div>
+
+            <!-- Shown when signed in -->
+            <div id="create-unlocked-panel" class="create-unlocked-panel" hidden>
+              <div>
+                <label for="create-room-title-input" class="sub-label">Room Title (optional)</label>
+                <input
+                  type="text"
+                  id="create-room-title-input"
+                  maxlength="60"
+                  placeholder="e.g., Friday Movie Night"
+                >
+              </div>
+
+              <label class="checkbox-row" for="save-room-checkbox">
+                <input type="checkbox" id="save-room-checkbox">
+                <span>Save room to my account</span>
+              </label>
+
+              <div id="create-default-url-wrap" hidden>
+                <label for="create-default-url-input" class="sub-label">Default Video URL (optional)</label>
+                <input
+                  type="url"
+                  id="create-default-url-input"
+                  maxlength="500"
+                  placeholder="https://..."
+                  autocomplete="off"
+                >
+              </div>
+
+              <button type="button" id="create-room-btn" class="btn btn-primary btn-full">
+                Create Room
+              </button>
+            </div>
+          </section>
         </div>
+
+        <!-- Saved Rooms List (Signed-in users only) -->
+        <section id="saved-rooms-section" class="saved-rooms-section" aria-labelledby="saved-rooms-heading" hidden>
+          <div class="saved-rooms-header">
+            <h2 id="saved-rooms-heading">Your Saved Rooms</h2>
+            <button type="button" id="refresh-saved-rooms-btn" class="btn btn-ghost btn-xs">
+              Refresh
+            </button>
+          </div>
+          <p id="saved-rooms-empty" class="saved-rooms-empty">
+            No saved rooms yet. Check <strong>Save room to my account</strong> when creating a room to keep a permanent 6-character code.
+          </p>
+          <ul id="saved-rooms-list" class="saved-rooms-list" aria-label="Saved rooms"></ul>
+        </section>
       </div>
     </main>
 
@@ -88,6 +195,7 @@
             <span class="room-code-pill">
               Room <code id="active-room-code">------</code>
             </span>
+            <span id="active-room-title-pill" class="room-title-pill" hidden></span>
             <span id="my-role-badge" class="role-badge role-viewer">Viewer</span>
           </div>
         </div>
@@ -115,6 +223,19 @@
             </button>
             <span id="copy-invite-tip" class="copy-tip" role="status"></span>
           </span>
+
+          <button
+            type="button"
+            id="open-report-btn"
+            class="btn btn-ghost"
+            aria-label="Report an issue in this room"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path>
+              <line x1="4" y1="22" x2="4" y2="15"></line>
+            </svg>
+            <span>Report</span>
+          </button>
 
           <button
             type="button"
@@ -597,6 +718,256 @@
     </footer>
   </div>
 
+  <!-- ==================== PHASE 3: AUTH MODAL DIALOG (LOG IN / SIGN UP) ==================== -->
+  <dialog
+    id="auth-dialog"
+    class="info-dialog auth-dialog"
+    closedby="any"
+    aria-labelledby="auth-dialog-title"
+  >
+    <div class="dialog-content">
+      <div class="dialog-header-row">
+        <h1 id="auth-dialog-title">Sign In to WatchTogether</h1>
+        <button type="button" id="close-auth-dialog-btn" class="toast-close" aria-label="Close sign in dialog">
+          ×
+        </button>
+      </div>
+
+      <div class="auth-mode-switch" role="group" aria-label="Authentication mode">
+        <button type="button" id="switch-login-tab-btn" class="mode-btn is-active" aria-pressed="true">
+          Log In
+        </button>
+        <button type="button" id="switch-signup-tab-btn" class="mode-btn" aria-pressed="false">
+          Sign Up
+        </button>
+      </div>
+
+      <div id="auth-dialog-alert" class="alert-banner" role="alert" hidden></div>
+
+      <!-- Log In Form (separate form element for password manager current-password autofill) -->
+      <form id="login-form" class="dialog-form">
+        <div class="dialog-field">
+          <label for="login-email-input">Email</label>
+          <input
+            type="email"
+            id="login-email-input"
+            name="email"
+            autocomplete="username"
+            spellcheck="false"
+            required
+          >
+        </div>
+
+        <div class="dialog-field">
+          <div class="label-with-toggle">
+            <label for="login-password-input">Password</label>
+            <button
+              type="button"
+              id="toggle-login-pw-btn"
+              class="pw-toggle-btn"
+              aria-pressed="false"
+            >
+              Show
+            </button>
+          </div>
+          <input
+            type="password"
+            id="login-password-input"
+            name="password"
+            autocomplete="current-password"
+            minlength="6"
+            required
+          >
+        </div>
+
+        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-full">
+          Log In
+        </button>
+      </form>
+
+      <!-- Sign Up Form (separate form element for password manager new-password autofill) -->
+      <form id="signup-form" class="dialog-form" hidden>
+        <div class="dialog-field">
+          <label for="signup-name-input">Display Name (1–24 chars)</label>
+          <input
+            type="text"
+            id="signup-name-input"
+            name="displayName"
+            autocomplete="nickname"
+            maxlength="24"
+            required
+          >
+        </div>
+
+        <div class="dialog-field">
+          <label for="signup-email-input">Email</label>
+          <input
+            type="email"
+            id="signup-email-input"
+            name="email"
+            autocomplete="username"
+            spellcheck="false"
+            required
+          >
+        </div>
+
+        <div class="dialog-field">
+          <div class="label-with-toggle">
+            <label for="signup-password-input">Password (6+ chars)</label>
+            <button
+              type="button"
+              id="toggle-signup-pw-btn"
+              class="pw-toggle-btn"
+              aria-pressed="false"
+            >
+              Show
+            </button>
+          </div>
+          <input
+            type="password"
+            id="signup-password-input"
+            name="new-password"
+            autocomplete="new-password"
+            minlength="6"
+            required
+          >
+        </div>
+
+        <button type="submit" id="signup-submit-btn" class="btn btn-primary btn-full">
+          Create Account
+        </button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- ==================== PHASE 3: EDIT SAVED ROOM DIALOG ==================== -->
+  <dialog
+    id="edit-room-dialog"
+    class="info-dialog"
+    closedby="any"
+    aria-labelledby="edit-room-dialog-title"
+  >
+    <div class="dialog-content">
+      <div class="dialog-header-row">
+        <h1 id="edit-room-dialog-title">Edit Saved Room</h1>
+        <button type="button" id="close-edit-room-btn" class="toast-close" aria-label="Close edit room dialog">
+          ×
+        </button>
+      </div>
+
+      <div id="edit-room-alert" class="alert-banner" role="alert" hidden></div>
+
+      <form id="edit-room-form" class="dialog-form">
+        <input type="hidden" id="edit-room-code-input" name="code">
+
+        <div class="dialog-field">
+          <label for="edit-room-title-input">Room Title</label>
+          <input
+            type="text"
+            id="edit-room-title-input"
+            name="title"
+            maxlength="60"
+            required
+          >
+        </div>
+
+        <div class="dialog-field">
+          <label for="edit-room-url-input">Default Video URL (optional)</label>
+          <input
+            type="url"
+            id="edit-room-url-input"
+            name="default_video_url"
+            maxlength="500"
+            placeholder="https://..."
+            autocomplete="off"
+          >
+        </div>
+
+        <label class="checkbox-row" for="edit-room-private-checkbox">
+          <input type="checkbox" id="edit-room-private-checkbox" name="is_private">
+          <span>Private invite-only room</span>
+        </label>
+
+        <div class="dialog-actions">
+          <button type="button" id="cancel-edit-room-btn" class="btn btn-secondary">
+            Cancel
+          </button>
+          <button type="submit" id="save-edit-room-btn" class="btn btn-primary">
+            Save Changes
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- ==================== PHASE 3: REPORT ROOM / USER DIALOG ==================== -->
+  <dialog
+    id="report-dialog"
+    class="info-dialog"
+    closedby="any"
+    aria-labelledby="report-dialog-title"
+  >
+    <div class="dialog-content">
+      <div class="dialog-header-row">
+        <h1 id="report-dialog-title">Submit a Moderation Report</h1>
+        <button type="button" id="close-report-dialog-btn" class="toast-close" aria-label="Close report dialog">
+          ×
+        </button>
+      </div>
+
+      <div id="report-dialog-alert" class="alert-banner" role="alert" hidden></div>
+
+      <!-- Prompt shown to unauthenticated guests -->
+      <div id="report-guest-prompt" class="create-locked-panel" hidden>
+        <p class="locked-note">Log in to submit a report.</p>
+        <p class="box-desc">Signed-in accounts help keep moderation queues free of automated spam.</p>
+        <button type="button" id="report-login-trigger-btn" class="btn btn-primary btn-full">
+          Log In or Sign Up
+        </button>
+      </div>
+
+      <!-- Report form shown to signed-in users -->
+      <form id="report-form" class="dialog-form">
+        <div class="dialog-field">
+          <label for="report-target-select">Who or what are you reporting?</label>
+          <select id="report-target-select" name="reportedTarget">
+            <option value="">General room / shared content</option>
+          </select>
+        </div>
+
+        <div class="dialog-field">
+          <label for="report-category-select">Reason</label>
+          <select id="report-category-select" name="category" required>
+            <option value="Unauthorized or inappropriate shared content">Unauthorized or inappropriate shared content</option>
+            <option value="Harassment or abusive chat / voice">Harassment or abusive chat / voice</option>
+            <option value="Spam or disruptive room behavior">Spam or disruptive room behavior</option>
+            <option value="Other policy concern">Other policy concern</option>
+          </select>
+        </div>
+
+        <div class="dialog-field">
+          <label for="report-notes-input">Short Note (optional, up to 220 chars)</label>
+          <textarea
+            id="report-notes-input"
+            name="notes"
+            rows="3"
+            maxlength="220"
+            placeholder="Provide brief details for moderators..."
+          ></textarea>
+        </div>
+
+        <div class="dialog-actions">
+          <button type="button" id="cancel-report-btn" class="btn btn-secondary">
+            Cancel
+          </button>
+          <button type="submit" id="submit-report-btn" class="btn btn-primary">
+            Submit Report
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
   <!-- Native Modal Dialog for Guidelines & Host Moderation Info -->
   <dialog
     id="room-info-dialog"
@@ -610,9 +981,9 @@
         WatchTogether rooms are ephemeral, private sessions intended solely for co-watching and screen sharing content you have permission and the legal right to view and share.
       </p>
       <ul class="dialog-list">
-        <li><strong>Zero Server Recording:</strong> Rooms exist only in memory while active and disappear automatically when the last participant leaves. Voice and screen streams connect peer-to-peer via WebRTC.</li>
-        <li><strong>Co-Host Controls:</strong> The Host can toggle <em>Can Control</em> on any viewer to let them control video playback or share their desktop screen.</li>
-        <li><strong>Host Moderation:</strong> The Host can force-mute any participant's microphone in voice chat or kick disruptive users from the room at any time.</li>
+        <li><strong>Hybrid Guest Access:</strong> Anyone with a room's 6-character code or invite link can join as a guest in memory, while creating, hosting, saving rooms, and filing moderation reports require an account.</li>
+        <li><strong>Zero Media Recording:</strong> Live playback positions, chat, and WebRTC signaling run in memory; voice and screen streams connect peer-to-peer.</li>
+        <li><strong>Host Moderation:</strong> The Host can toggle <em>Can Control</em> (Co-Host), force-mute any voice participant, or kick disruptive users at any time.</li>
       </ul>
       <form method="dialog" class="dialog-actions">
         <button value="close" class="btn btn-primary" autofocus>Got it</button>

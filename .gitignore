@@ -1,9 +1,10 @@
 # Dependencies
 node_modules/
 
-# Environment variables
+# Environment variables (keep .env.example tracked)
 .env
 .env.*
+!.env.example
 
 # Logs
 npm-debug.log*

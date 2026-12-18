@@ -5,20 +5,104 @@
   const DRIFT_THRESHOLD_SECONDS = 2.0;
   const DEFAULT_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
   const SPEAKING_THRESHOLD = 16;
+  const AUTH_STORAGE_KEY = 'watchtogether_auth_session';
 
-  // Same-origin Socket.io connection (works over HTTP locally and HTTPS/WSS on Render)
-  const socket = io();
+  // Read any persisted Supabase session before opening the initial Socket.io connection
+  let authSession = readStoredSession();
+  let authProfile = null;
+  let savedRooms = [];
+  let reopenReportAfterAuth = false;
+
+  // Same-origin Socket.io connection (passes accessToken when signed in; works for guests when omitted)
+  const socket = io({
+    auth: {
+      accessToken: authSession?.access_token || ''
+    }
+  });
 
   // ==================== DOM ELEMENTS ====================
+  const landingTopbar = document.getElementById('landing-topbar');
+  const authGuestBar = document.getElementById('auth-guest-bar');
+  const authUserBar = document.getElementById('auth-user-bar');
+  const openLoginBtn = document.getElementById('open-login-btn');
+  const openSignupBtn = document.getElementById('open-signup-btn');
+  const authUserNameEl = document.getElementById('auth-user-name');
+  const authPlanBadgeEl = document.getElementById('auth-plan-badge');
+  const focusSavedRoomsBtn = document.getElementById('focus-saved-rooms-btn');
+  const savedRoomsCountPill = document.getElementById('saved-rooms-count-pill');
+  const logoutBtn = document.getElementById('logout-btn');
+
   const landingView = document.getElementById('landing-view');
   const roomView = document.getElementById('room-view');
   const landingAlert = document.getElementById('landing-alert');
   const displayNameInput = document.getElementById('display-name-input');
-  const createRoomBtn = document.getElementById('create-room-btn');
+
   const joinRoomForm = document.getElementById('join-room-form');
   const roomCodeInput = document.getElementById('room-code-input');
 
+  const hostAccessTag = document.getElementById('host-access-tag');
+  const createLockedPanel = document.getElementById('create-locked-panel');
+  const createSigninTriggerBtn = document.getElementById('create-signin-trigger-btn');
+  const createUnlockedPanel = document.getElementById('create-unlocked-panel');
+  const createRoomTitleInput = document.getElementById('create-room-title-input');
+  const saveRoomCheckbox = document.getElementById('save-room-checkbox');
+  const createDefaultUrlWrap = document.getElementById('create-default-url-wrap');
+  const createDefaultUrlInput = document.getElementById('create-default-url-input');
+  const createRoomBtn = document.getElementById('create-room-btn');
+
+  const savedRoomsSection = document.getElementById('saved-rooms-section');
+  const refreshSavedRoomsBtn = document.getElementById('refresh-saved-rooms-btn');
+  const savedRoomsEmpty = document.getElementById('saved-rooms-empty');
+  const savedRoomsListEl = document.getElementById('saved-rooms-list');
+
+  // Auth Dialog Elements
+  const authDialog = document.getElementById('auth-dialog');
+  const authDialogTitle = document.getElementById('auth-dialog-title');
+  const closeAuthDialogBtn = document.getElementById('close-auth-dialog-btn');
+  const switchLoginTabBtn = document.getElementById('switch-login-tab-btn');
+  const switchSignupTabBtn = document.getElementById('switch-signup-tab-btn');
+  const authDialogAlert = document.getElementById('auth-dialog-alert');
+  const loginForm = document.getElementById('login-form');
+  const loginEmailInput = document.getElementById('login-email-input');
+  const loginPasswordInput = document.getElementById('login-password-input');
+  const toggleLoginPwBtn = document.getElementById('toggle-login-pw-btn');
+  const loginSubmitBtn = document.getElementById('login-submit-btn');
+  const signupForm = document.getElementById('signup-form');
+  const signupNameInput = document.getElementById('signup-name-input');
+  const signupEmailInput = document.getElementById('signup-email-input');
+  const signupPasswordInput = document.getElementById('signup-password-input');
+  const toggleSignupPwBtn = document.getElementById('toggle-signup-pw-btn');
+  const signupSubmitBtn = document.getElementById('signup-submit-btn');
+
+  // Edit Saved Room Dialog Elements
+  const editRoomDialog = document.getElementById('edit-room-dialog');
+  const closeEditRoomBtn = document.getElementById('close-edit-room-btn');
+  const cancelEditRoomBtn = document.getElementById('cancel-edit-room-btn');
+  const editRoomAlert = document.getElementById('edit-room-alert');
+  const editRoomForm = document.getElementById('edit-room-form');
+  const editRoomCodeInput = document.getElementById('edit-room-code-input');
+  const editRoomTitleInput = document.getElementById('edit-room-title-input');
+  const editRoomUrlInput = document.getElementById('edit-room-url-input');
+  const editRoomPrivateCheckbox = document.getElementById('edit-room-private-checkbox');
+  const saveEditRoomBtn = document.getElementById('save-edit-room-btn');
+
+  // Report Dialog Elements
+  const openReportBtn = document.getElementById('open-report-btn');
+  const reportDialog = document.getElementById('report-dialog');
+  const closeReportDialogBtn = document.getElementById('close-report-dialog-btn');
+  const cancelReportBtn = document.getElementById('cancel-report-btn');
+  const reportDialogAlert = document.getElementById('report-dialog-alert');
+  const reportGuestPrompt = document.getElementById('report-guest-prompt');
+  const reportLoginTriggerBtn = document.getElementById('report-login-trigger-btn');
+  const reportForm = document.getElementById('report-form');
+  const reportTargetSelect = document.getElementById('report-target-select');
+  const reportCategorySelect = document.getElementById('report-category-select');
+  const reportNotesInput = document.getElementById('report-notes-input');
+  const submitReportBtn = document.getElementById('submit-report-btn');
+
+  // Room Header & Workspace Elements
   const activeRoomCodeEl = document.getElementById('active-room-code');
+  const activeRoomTitlePill = document.getElementById('active-room-title-pill');
   const myRoleBadge = document.getElementById('my-role-badge');
   const inviteUrlSource = document.getElementById('invite-url-source');
   const copyInviteTip = document.getElementById('copy-invite-tip');
@@ -27,7 +111,7 @@
   const leaveRoomBtn = document.getElementById('leave-room-btn');
   const roomWorkspace = document.getElementById('room-workspace');
 
-  // Phase 2: Stage mode bar & screen share elements
+  // Stage mode bar & screen share elements
   const modeVideoBtn = document.getElementById('mode-video-btn');
   const modeScreenBtn = document.getElementById('mode-screen-btn');
   const modeScreenBtnText = document.getElementById('mode-screen-btn-text');
@@ -81,7 +165,7 @@
   const volumeSlider = document.getElementById('volume-slider');
   const fullscreenBtn = document.getElementById('fullscreen-btn');
 
-  // Phase 2: Voice bar & modal dialog elements
+  // Voice bar & info modal dialog elements
   const voiceCountPill = document.getElementById('voice-count-pill');
   const selfHostMutedBadge = document.getElementById('self-host-muted-badge');
   const voiceMuteBtn = document.getElementById('voice-mute-btn');
@@ -109,12 +193,12 @@
 
   // ==================== CLIENT ROOM STATE ====================
   let currentRoomCode = '';
+  let currentRoomTitle = '';
   let selfId = '';
   let currentRole = 'viewer'; // 'host' | 'cohost' | 'viewer'
   let participants = [];
   let unreadChatCount = 0;
 
-  // Phase 1 synced video state
   let syncedState = {
     videoType: 'none',
     videoUrl: '',
@@ -136,26 +220,21 @@
   let pendingYouTubeVideoId = '';
   let ignoreYtEventsUntil = 0;
 
-  // ==================== PHASE 2: WEBRTC & MEDIA STATE ====================
+  // Phase 2 WebRTC & Media state
   const supportsDisplayMedia = Boolean(
     navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function'
   );
-
-  // Two strictly separated RTCPeerConnection Maps so voice and screen never interfere
-  const voicePeers = new Map(); // peerId -> { pc, audioEl, analyser, dataArray, sourceNode }
-  const screenPeers = new Map(); // peerId -> RTCPeerConnection
-  const pendingIceCandidates = new Map(); // "${channel}:${peerId}" -> RTCIceCandidateInit[]
-
+  const voicePeers = new Map();
+  const screenPeers = new Map();
+  const pendingIceCandidates = new Map();
   let cachedIceServers = null;
 
-  // Room-wide Phase 2 snapshot from server
   let mediaState = {
-    voiceUsers: [], // [{ id, muted, hostMuted }]
+    voiceUsers: [],
     screenSharerId: null,
     screenSharerName: ''
   };
 
-  // Local voice chat state
   let inVoice = false;
   let voiceMuted = false;
   let hostMuted = false;
@@ -166,11 +245,52 @@
   let localVoiceSourceNode = null;
   const speakingPeerIds = new Set();
 
-  // Local desktop screen share state
   let localScreenStream = null;
   let showingLocalPreview = false;
 
-  // ==================== INITIALIZATION & PROGRESSIVE ENHANCEMENT ====================
+  // ==================== STORAGE & SESSION HELPERS ====================
+  function readStoredSession() {
+    try {
+      const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.access_token === 'string') {
+        return parsed;
+      }
+    } catch {
+      // Ignore malformed storage entry
+    }
+    return null;
+  }
+
+  function writeStoredSession(session) {
+    authSession = session || null;
+    try {
+      if (session) {
+        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
+      } else {
+        localStorage.removeItem(AUTH_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function syncSocketAuth(reconnectIfLanding = false) {
+    const token = authSession?.access_token || '';
+    socket.auth = { accessToken: token };
+
+    if (reconnectIfLanding && !currentRoomCode) {
+      socket.disconnect().connect();
+      return;
+    }
+
+    if (socket.connected) {
+      socket.emit('auth-sync', { accessToken: token });
+    }
+  }
+
+  // ==================== INITIALIZATION & DIALOG FALLBACKS ====================
   const savedName = sessionStorage.getItem('watchtogether_display_name');
   if (savedName) {
     displayNameInput.value = savedName;
@@ -180,8 +300,9 @@
   const invitedRoomCode = initialParams.get('room');
   if (invitedRoomCode) {
     roomCodeInput.value = invitedRoomCode.trim().toUpperCase().slice(0, 6);
-    showLandingNotice(
-      `Invited to room ${roomCodeInput.value}. Enter your display name and click Join Room.`,
+    showBannerNotice(
+      landingAlert,
+      `Invited to room ${roomCodeInput.value}. Enter a display name and click Join Room (no login needed).`,
       false
     );
     displayNameInput.focus();
@@ -193,27 +314,28 @@
     screenshareUnsupportedNote.hidden = false;
   }
 
-  // Native <dialog> fallback for browsers without Invoker Commands or closedby="any"
   if (!('commandForElement' in HTMLButtonElement.prototype) && openInfoDialogBtn && roomInfoDialog) {
     openInfoDialogBtn.addEventListener('click', () => {
       roomInfoDialog.showModal();
     });
   }
 
-  if (!('closedBy' in HTMLDialogElement.prototype) && roomInfoDialog) {
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
     const isOutsideDialog = (e, dialog) => {
       const r = dialog.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
-    let pressedOutside = false;
-    roomInfoDialog.addEventListener('pointerdown', (e) => {
-      pressedOutside = isOutsideDialog(e, roomInfoDialog);
-    });
-    roomInfoDialog.addEventListener('pointerup', (e) => {
-      if (pressedOutside && isOutsideDialog(e, roomInfoDialog)) {
-        roomInfoDialog.close();
-      }
-    });
+    for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dlg.addEventListener('pointerdown', (e) => {
+        pressedOutside = isOutsideDialog(e, dlg);
+      });
+      dlg.addEventListener('pointerup', (e) => {
+        if (pressedOutside && isOutsideDialog(e, dlg)) {
+          dlg.close();
+        }
+      });
+    }
   }
 
   window.onYouTubeIframeAPIReady = () => {
@@ -223,7 +345,7 @@
     }
   };
 
-  // ==================== HELPERS ====================
+  // ==================== GENERIC UI HELPERS ====================
   function canControl() {
     return currentRole === 'host' || currentRole === 'cohost';
   }
@@ -260,6 +382,10 @@
     return 'Viewer';
   }
 
+  function getPlanLabel(plan) {
+    return plan === 'host_pro' ? 'Host Pro' : 'Free';
+  }
+
   function getVoiceRecord(userId) {
     return mediaState.voiceUsers.find((v) => v.id === userId) || null;
   }
@@ -269,6 +395,37 @@
     if (!syncedState.isPlaying) return syncedState.timestamp;
     const elapsedSeconds = Math.max(0, (Date.now() - syncedState.receivedAt) / 1000);
     return syncedState.timestamp + elapsedSeconds * syncedState.playbackRate;
+  }
+
+  function showBannerNotice(el, message, isError = true) {
+    if (!el) return;
+    if (!message) {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = message;
+    el.style.backgroundColor = isError ? 'var(--red-50)' : 'var(--blue-50)';
+    el.style.borderColor = isError ? 'var(--red-200)' : 'var(--blue-200)';
+    el.style.color = isError ? 'var(--red-600)' : 'var(--blue-700)';
+  }
+
+  function getValidatedDisplayName() {
+    const fallbackProfileName = authProfile?.display_name || '';
+    const name = displayNameInput.value.trim() || fallbackProfileName;
+    if (!name) {
+      showBannerNotice(
+        landingAlert,
+        'Please enter a display name before entering a room.',
+        true
+      );
+      displayNameInput.focus();
+      return null;
+    }
+    displayNameInput.value = name;
+    sessionStorage.setItem('watchtogether_display_name', name);
+    return name;
   }
 
   function extractYouTubeId(rawUrl) {
@@ -326,29 +483,591 @@
     return { videoType: 'html5', videoUrl: trimmed, videoId: '' };
   }
 
-  function showLandingNotice(message, isError = true) {
-    if (!message) {
-      landingAlert.hidden = true;
-      landingAlert.textContent = '';
-      return;
+  // ==================== PHASE 3: AUTHENTICATION & SAVED ROOMS ====================
+  function updateAuthUI() {
+    const signedIn = Boolean(authSession?.access_token && authProfile);
+
+    authGuestBar.hidden = signedIn;
+    authUserBar.hidden = !signedIn;
+
+    createLockedPanel.hidden = signedIn;
+    createUnlockedPanel.hidden = !signedIn;
+    savedRoomsSection.hidden = !signedIn;
+
+    hostAccessTag.textContent = signedIn ? 'Ready to host' : 'Account required';
+    hostAccessTag.classList.toggle('is-unlocked', signedIn);
+
+    if (signedIn) {
+      authUserNameEl.textContent = authProfile.display_name || 'Member';
+      const plan = authProfile.plan || 'free';
+      authPlanBadgeEl.textContent = getPlanLabel(plan);
+      authPlanBadgeEl.className = `plan-badge plan-${plan}`;
+
+      if (!displayNameInput.value.trim() && authProfile.display_name) {
+        displayNameInput.value = authProfile.display_name;
+      }
     }
-    landingAlert.hidden = false;
-    landingAlert.textContent = message;
-    landingAlert.style.backgroundColor = isError ? 'var(--red-50)' : 'var(--blue-50)';
-    landingAlert.style.borderColor = isError ? 'var(--red-200)' : 'var(--blue-200)';
-    landingAlert.style.color = isError ? 'var(--red-600)' : 'var(--blue-700)';
+
+    renderSavedRoomsList();
   }
 
-  function getValidatedDisplayName() {
-    const name = displayNameInput.value.trim();
-    if (!name) {
-      showLandingNotice('Please enter a display name before entering a room.', true);
-      displayNameInput.focus();
-      return null;
+  function openAuthDialog(mode = 'login', noticeMessage = '', isError = false) {
+    switchAuthTab(mode);
+    showBannerNotice(authDialogAlert, noticeMessage, isError);
+    if (!authDialog.open) {
+      authDialog.showModal();
     }
-    sessionStorage.setItem('watchtogether_display_name', name);
-    return name;
   }
+
+  function switchAuthTab(mode) {
+    const isLogin = mode !== 'signup';
+    switchLoginTabBtn.classList.toggle('is-active', isLogin);
+    switchLoginTabBtn.setAttribute('aria-pressed', String(isLogin));
+    switchSignupTabBtn.classList.toggle('is-active', !isLogin);
+    switchSignupTabBtn.setAttribute('aria-pressed', String(!isLogin));
+
+    loginForm.hidden = !isLogin;
+    signupForm.hidden = isLogin;
+    authDialogTitle.textContent = isLogin
+      ? 'Log In to WatchTogether'
+      : 'Create a WatchTogether Account';
+    showBannerNotice(authDialogAlert, '');
+  }
+
+  function wirePasswordToggle(button, input) {
+    button.addEventListener('click', () => {
+      const showing = input.type === 'text';
+      input.type = showing ? 'password' : 'text';
+      button.setAttribute('aria-pressed', String(!showing));
+      button.textContent = showing ? 'Show' : 'Hide';
+    });
+  }
+
+  wirePasswordToggle(toggleLoginPwBtn, loginPasswordInput);
+  wirePasswordToggle(toggleSignupPwBtn, signupPasswordInput);
+
+  openLoginBtn.addEventListener('click', () => openAuthDialog('login'));
+  openSignupBtn.addEventListener('click', () => openAuthDialog('signup'));
+  createSigninTriggerBtn.addEventListener('click', () => openAuthDialog('login'));
+  closeAuthDialogBtn.addEventListener('click', () => authDialog.close());
+  switchLoginTabBtn.addEventListener('click', () => switchAuthTab('login'));
+  switchSignupTabBtn.addEventListener('click', () => switchAuthTab('signup'));
+
+  focusSavedRoomsBtn.addEventListener('click', () => {
+    savedRoomsSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
+
+  saveRoomCheckbox.addEventListener('change', () => {
+    createDefaultUrlWrap.hidden = !saveRoomCheckbox.checked;
+  });
+
+  async function tryRefreshSession() {
+    if (!authSession?.refresh_token) return false;
+    try {
+      const res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: authSession.refresh_token })
+      });
+      if (!res.ok) {
+        return false;
+      }
+      const data = await res.json();
+      if (data?.session && data?.profile) {
+        writeStoredSession(data.session);
+        authProfile = data.profile;
+        syncSocketAuth(false);
+        updateAuthUI();
+        return true;
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+    return false;
+  }
+
+  async function authorizedFetch(url, options = {}) {
+    if (!authSession?.access_token) {
+      return { res: null, data: { error: 'Please log in first.' }, status: 401 };
+    }
+
+    // Proactively refresh if token expires within 60 seconds
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (authSession.expires_at && authSession.expires_at - nowSec < 60) {
+      await tryRefreshSession();
+    }
+
+    const buildHeaders = () => ({
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+      Authorization: `Bearer ${authSession.access_token}`
+    });
+
+    let res = await fetch(url, { ...options, headers: buildHeaders() });
+    if (res.status === 401 && authSession?.refresh_token) {
+      const refreshed = await tryRefreshSession();
+      if (refreshed) {
+        res = await fetch(url, { ...options, headers: buildHeaders() });
+      }
+    }
+
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
+
+    return { res, data, status: res.status };
+  }
+
+  async function restoreSessionOnLoad() {
+    updateAuthUI();
+    if (!authSession?.access_token) return;
+
+    try {
+      const { status, data } = await authorizedFetch('/api/auth/me');
+      if (status === 503) {
+        // Server does not have Supabase env vars configured yet; stay cleanly in guest mode
+        authProfile = null;
+        updateAuthUI();
+        return;
+      }
+
+      if (status !== 200 || !data?.profile) {
+        writeStoredSession(null);
+        authProfile = null;
+        syncSocketAuth(true);
+        updateAuthUI();
+        return;
+      }
+
+      if (data.isGloballyBanned || data.profile.is_banned) {
+        writeStoredSession(null);
+        authProfile = null;
+        syncSocketAuth(true);
+        updateAuthUI();
+        showBannerNotice(landingAlert, 'Your account has been suspended.', true);
+        return;
+      }
+
+      authProfile = data.profile;
+      syncSocketAuth(false);
+      updateAuthUI();
+      await fetchSavedRooms();
+    } catch {
+      // Network error on load; keep UI usable for guest joining
+    }
+  }
+
+  // Background token refresh check every 4 minutes
+  setInterval(() => {
+    if (!authSession?.expires_at || !authSession?.refresh_token) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (authSession.expires_at - nowSec < 300) {
+      tryRefreshSession();
+    }
+  }, 4 * 60_000);
+
+  loginForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showBannerNotice(authDialogAlert, '');
+    loginSubmitBtn.disabled = true;
+
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: loginEmailInput.value.trim(),
+          password: loginPasswordInput.value
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok || !data?.session || !data?.profile) {
+        showBannerNotice(
+          authDialogAlert,
+          data?.error || 'Unable to log in. Check your credentials.',
+          true
+        );
+        return;
+      }
+
+      writeStoredSession(data.session);
+      authProfile = data.profile;
+      loginPasswordInput.value = '';
+      syncSocketAuth(!currentRoomCode);
+      updateAuthUI();
+      await fetchSavedRooms();
+      authDialog.close();
+
+      if (reopenReportAfterAuth && currentRoomCode) {
+        reopenReportAfterAuth = false;
+        openReportModal();
+      }
+    } catch {
+      showBannerNotice(authDialogAlert, 'Network error while logging in.', true);
+    } finally {
+      loginSubmitBtn.disabled = false;
+    }
+  });
+
+  signupForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showBannerNotice(authDialogAlert, '');
+    signupSubmitBtn.disabled = true;
+
+    try {
+      const email = signupEmailInput.value.trim();
+      const displayName = signupNameInput.value.trim();
+      const password = signupPasswordInput.value;
+
+      const res = await fetch('/api/auth/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, displayName })
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        showBannerNotice(
+          authDialogAlert,
+          data?.error || 'Could not create account.',
+          true
+        );
+        return;
+      }
+
+      signupPasswordInput.value = '';
+
+      if (data.confirmationRequired) {
+        loginEmailInput.value = email;
+        switchAuthTab('login');
+        showBannerNotice(
+          authDialogAlert,
+          data.message || 'Check your email inbox to confirm your account, then log in.',
+          false
+        );
+        return;
+      }
+
+      if (data.session && data.profile) {
+        writeStoredSession(data.session);
+        authProfile = data.profile;
+        syncSocketAuth(!currentRoomCode);
+        updateAuthUI();
+        await fetchSavedRooms();
+        authDialog.close();
+
+        if (reopenReportAfterAuth && currentRoomCode) {
+          reopenReportAfterAuth = false;
+          openReportModal();
+        }
+      }
+    } catch {
+      showBannerNotice(authDialogAlert, 'Network error while creating account.', true);
+    } finally {
+      signupSubmitBtn.disabled = false;
+    }
+  });
+
+  logoutBtn.addEventListener('click', async () => {
+    const token = authSession?.access_token || '';
+    writeStoredSession(null);
+    authProfile = null;
+    savedRooms = [];
+    syncSocketAuth(true);
+    updateAuthUI();
+
+    if (token) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }).catch(() => {});
+    }
+  });
+
+  // ==================== SAVED ROOMS CRUD ====================
+  async function fetchSavedRooms() {
+    if (!authSession?.access_token || !authProfile) {
+      savedRooms = [];
+      renderSavedRoomsList();
+      return;
+    }
+
+    const { status, data } = await authorizedFetch('/api/rooms/mine');
+    if (status === 200 && Array.isArray(data?.rooms)) {
+      savedRooms = data.rooms;
+    }
+    renderSavedRoomsList();
+  }
+
+  refreshSavedRoomsBtn.addEventListener('click', () => {
+    fetchSavedRooms();
+  });
+
+  function renderSavedRoomsList() {
+    savedRoomsCountPill.textContent = String(savedRooms.length);
+    savedRoomsEmpty.hidden = savedRooms.length > 0;
+
+    const items = savedRooms.map((room) => {
+      const li = document.createElement('li');
+      li.className = 'saved-room-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'saved-room-meta';
+
+      const titleLine = document.createElement('div');
+      titleLine.className = 'saved-room-title-line';
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'saved-room-title';
+      titleEl.textContent = room.title || 'Untitled Room';
+
+      const codeEl = document.createElement('code');
+      codeEl.className = 'saved-room-code';
+      codeEl.textContent = room.code;
+
+      titleLine.append(titleEl, codeEl);
+
+      if (room.isLive) {
+        const liveEl = document.createElement('span');
+        liveEl.className = 'saved-room-live';
+        liveEl.textContent = `Live (${room.liveParticipantCount || 1})`;
+        titleLine.append(liveEl);
+      }
+
+      meta.append(titleLine);
+
+      if (room.default_video_url) {
+        const sub = document.createElement('span');
+        sub.className = 'saved-room-sub';
+        sub.textContent = `Default media: ${room.default_video_url}`;
+        meta.append(sub);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'saved-room-actions';
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn btn-primary btn-xs';
+      openBtn.textContent = room.isLive ? 'Rejoin as Host' : 'Open Room';
+      openBtn.addEventListener('click', () => {
+        openSavedRoom(room.code);
+      });
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-secondary btn-xs';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('click', () => {
+        openEditSavedRoomDialog(room);
+      });
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'btn btn-danger-outline btn-xs';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.addEventListener('click', () => {
+        deleteSavedRoom(room.code);
+      });
+
+      actions.append(openBtn, editBtn, deleteBtn);
+      li.append(meta, actions);
+      return li;
+    });
+
+    savedRoomsListEl.replaceChildren(...items);
+  }
+
+  function openSavedRoom(code) {
+    const displayName = getValidatedDisplayName();
+    if (!displayName) return;
+
+    socket.emit(
+      'create-room',
+      {
+        roomCode: code,
+        displayName,
+        accessToken: authSession?.access_token || ''
+      },
+      (res) => {
+        if (!res || !res.ok) {
+          if (res?.code === 'AUTH_REQUIRED') {
+            openAuthDialog('login', res.error, true);
+            return;
+          }
+          showBannerNotice(landingAlert, res?.error || 'Unable to open saved room.', true);
+          return;
+        }
+        enterRoomUI({
+          roomCode: res.roomCode,
+          roomTitle: res.roomTitle,
+          selfSocketId: res.selfId,
+          role: res.role,
+          state: res.state,
+          participantsList: res.participants,
+          initialMediaState: res.mediaState
+        });
+      }
+    );
+  }
+
+  function openEditSavedRoomDialog(room) {
+    editRoomCodeInput.value = room.code;
+    editRoomTitleInput.value = room.title || '';
+    editRoomUrlInput.value = room.default_video_url || '';
+    editRoomPrivateCheckbox.checked = room.is_private !== false;
+    showBannerNotice(editRoomAlert, '');
+    editRoomDialog.showModal();
+  }
+
+  closeEditRoomBtn.addEventListener('click', () => editRoomDialog.close());
+  cancelEditRoomBtn.addEventListener('click', () => editRoomDialog.close());
+
+  editRoomForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const code = editRoomCodeInput.value;
+    if (!code) return;
+
+    saveEditRoomBtn.disabled = true;
+    showBannerNotice(editRoomAlert, '');
+
+    try {
+      const { status, data } = await authorizedFetch(`/api/rooms/${encodeURIComponent(code)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          title: editRoomTitleInput.value.trim(),
+          default_video_url: editRoomUrlInput.value.trim(),
+          is_private: editRoomPrivateCheckbox.checked
+        })
+      });
+
+      if (status !== 200 || !data?.ok) {
+        showBannerNotice(editRoomAlert, data?.error || 'Could not update saved room.', true);
+        return;
+      }
+
+      await fetchSavedRooms();
+      editRoomDialog.close();
+    } catch {
+      showBannerNotice(editRoomAlert, 'Network error updating saved room.', true);
+    } finally {
+      saveEditRoomBtn.disabled = false;
+    }
+  });
+
+  async function deleteSavedRoom(code) {
+    const { status, data } = await authorizedFetch(`/api/rooms/${encodeURIComponent(code)}`, {
+      method: 'DELETE'
+    });
+    if (status !== 200 || !data?.ok) {
+      showBannerNotice(landingAlert, data?.error || 'Could not delete saved room.', true);
+      return;
+    }
+    await fetchSavedRooms();
+  }
+
+  // ==================== PHASE 3: MODERATION REPORT DIALOG ====================
+  function openReportModal() {
+    if (!currentRoomCode) return;
+    showBannerNotice(reportDialogAlert, '');
+
+    const signedIn = Boolean(authSession?.access_token && authProfile);
+    reportGuestPrompt.hidden = signedIn;
+    reportForm.hidden = !signedIn;
+
+    if (signedIn) {
+      const options = [];
+      const generalOption = document.createElement('option');
+      generalOption.value = '';
+      generalOption.textContent = `General room (${currentRoomCode}) / shared content`;
+      options.push(generalOption);
+
+      for (const person of participants) {
+        if (person.id === selfId) continue;
+        const opt = document.createElement('option');
+        // Encode verified userId (if signed in) + display name safely
+        opt.value = JSON.stringify({
+          userId: person.userId || '',
+          name: person.name || 'Guest'
+        });
+        opt.textContent = `${person.name}${person.isGuest ? ' (Guest)' : ''}`;
+        options.push(opt);
+      }
+
+      reportTargetSelect.replaceChildren(...options);
+      reportNotesInput.value = '';
+    }
+
+    if (!reportDialog.open) {
+      reportDialog.showModal();
+    }
+  }
+
+  openReportBtn.addEventListener('click', openReportModal);
+  closeReportDialogBtn.addEventListener('click', () => reportDialog.close());
+  cancelReportBtn.addEventListener('click', () => reportDialog.close());
+
+  reportLoginTriggerBtn.addEventListener('click', () => {
+    reopenReportAfterAuth = true;
+    reportDialog.close();
+    openAuthDialog('login', 'Log in or create an account to submit your report.', false);
+  });
+
+  reportForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!currentRoomCode) return;
+
+    submitReportBtn.disabled = true;
+    showBannerNotice(reportDialogAlert, '');
+
+    let reportedUserId = '';
+    let reportedDisplayName = '';
+    if (reportTargetSelect.value) {
+      try {
+        const parsed = JSON.parse(reportTargetSelect.value);
+        reportedUserId = parsed.userId || '';
+        reportedDisplayName = parsed.name || '';
+      } catch {
+        // Ignore
+      }
+    }
+
+    const category = reportCategorySelect.value;
+    const notes = reportNotesInput.value.trim();
+    const combinedReason = notes ? `${category} — ${notes}` : category;
+
+    try {
+      const { status, data } = await authorizedFetch('/api/reports', {
+        method: 'POST',
+        body: JSON.stringify({
+          roomCode: currentRoomCode,
+          reason: combinedReason.slice(0, 300),
+          reportedUserId,
+          reportedDisplayName
+        })
+      });
+
+      if (status !== 201 || !data?.ok) {
+        showBannerNotice(
+          reportDialogAlert,
+          data?.error || 'Could not submit report.',
+          true
+        );
+        return;
+      }
+
+      reportDialog.close();
+      showToast(data.message || 'Report submitted for moderation review.');
+    } catch {
+      showBannerNotice(reportDialogAlert, 'Network error submitting report.', true);
+    } finally {
+      submitReportBtn.disabled = false;
+    }
+  });
 
   // ==================== ICE SERVERS FETCH ====================
   async function getIceServers() {
@@ -363,7 +1082,7 @@
         }
       }
     } catch {
-      // Fall back to default public STUN server
+      // Fallback to Google STUN
     }
     cachedIceServers = DEFAULT_ICE_SERVERS;
     return cachedIceServers;
@@ -375,7 +1094,7 @@
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidate));
       } catch {
-        // Ignore stale candidate after connection teardown
+        // Ignore stale candidate
       }
     } else {
       const list = pendingIceCandidates.get(key) || [];
@@ -555,6 +1274,7 @@
   // ==================== ROOM ENTRY / EXIT UI ====================
   function enterRoomUI({
     roomCode,
+    roomTitle = '',
     selfSocketId,
     role,
     state,
@@ -562,6 +1282,7 @@
     initialMediaState
   }) {
     currentRoomCode = roomCode;
+    currentRoomTitle = roomTitle || '';
     selfId = selfSocketId;
     currentRole = role;
     participants = participantsList || [];
@@ -580,17 +1301,24 @@
     inviteUrlSource.textContent = shareUrl.toString();
 
     activeRoomCodeEl.textContent = roomCode;
+    if (currentRoomTitle) {
+      activeRoomTitlePill.textContent = currentRoomTitle;
+      activeRoomTitlePill.hidden = false;
+    } else {
+      activeRoomTitlePill.textContent = '';
+      activeRoomTitlePill.hidden = true;
+    }
+
     chatMessagesEl.replaceChildren();
     toastRegion.replaceChildren();
 
+    landingTopbar.hidden = true;
     landingView.hidden = true;
     roomView.hidden = false;
-    showLandingNotice('');
+    showBannerNotice(landingAlert, '');
 
     // Reset sidebar to active Chat tab on room entry
     activateSidebarTab(tabChat);
-
-    // Warm ICE server cache asynchronously
     getIceServers();
 
     renderParticipants();
@@ -606,6 +1334,7 @@
     stopAllPlayers();
 
     currentRoomCode = '';
+    currentRoomTitle = '';
     selfId = '';
     currentRole = 'viewer';
     participants = [];
@@ -635,33 +1364,67 @@
     participantsListEl.replaceChildren();
     toastRegion.replaceChildren();
     screenshareTipBanner.hidden = true;
+    if (reportDialog.open) reportDialog.close();
 
     roomView.hidden = true;
+    landingTopbar.hidden = false;
     landingView.hidden = false;
-    showLandingNotice(alertMessage, Boolean(alertMessage));
+    showBannerNotice(landingAlert, alertMessage, Boolean(alertMessage));
+
+    if (authSession?.access_token && authProfile) {
+      fetchSavedRooms();
+    }
   }
 
   // ==================== CREATE / JOIN / LEAVE EVENTS ====================
   createRoomBtn.addEventListener('click', () => {
+    if (!authSession?.access_token || !authProfile) {
+      openAuthDialog('login', 'Please log in or sign up to create and host a room.', true);
+      return;
+    }
+
     const displayName = getValidatedDisplayName();
     if (!displayName) return;
 
+    const saveRoom = saveRoomCheckbox.checked;
+    const title = createRoomTitleInput.value.trim();
+    const defaultVideoUrl = saveRoom ? createDefaultUrlInput.value.trim() : '';
+
     createRoomBtn.disabled = true;
-    socket.emit('createRoom', { displayName }, (res) => {
-      createRoomBtn.disabled = false;
-      if (!res || !res.ok) {
-        showLandingNotice(res?.error || 'Could not create room.');
-        return;
+    socket.emit(
+      'create-room',
+      {
+        displayName,
+        title,
+        saveRoom,
+        defaultVideoUrl,
+        accessToken: authSession.access_token
+      },
+      (res) => {
+        createRoomBtn.disabled = false;
+        if (!res || !res.ok) {
+          if (res?.code === 'AUTH_REQUIRED') {
+            openAuthDialog('login', res.error, true);
+            return;
+          }
+          showBannerNotice(landingAlert, res?.error || 'Could not create room.', true);
+          return;
+        }
+
+        createRoomTitleInput.value = '';
+        createDefaultUrlInput.value = '';
+
+        enterRoomUI({
+          roomCode: res.roomCode,
+          roomTitle: res.roomTitle,
+          selfSocketId: res.selfId,
+          role: res.role,
+          state: res.state,
+          participantsList: res.participants,
+          initialMediaState: res.mediaState
+        });
       }
-      enterRoomUI({
-        roomCode: res.roomCode,
-        selfSocketId: res.selfId,
-        role: res.role,
-        state: res.state,
-        participantsList: res.participants,
-        initialMediaState: res.mediaState
-      });
-    });
+    );
   });
 
   roomCodeInput.addEventListener('input', () => {
@@ -675,25 +1438,34 @@
 
     const roomCode = roomCodeInput.value.trim().toUpperCase();
     if (roomCode.length !== 6) {
-      showLandingNotice('Please enter a valid 6-character room code.', true);
+      showBannerNotice(landingAlert, 'Please enter a valid 6-character room code.', true);
       roomCodeInput.focus();
       return;
     }
 
-    socket.emit('joinRoom', { roomCode, displayName }, (res) => {
-      if (!res || !res.ok) {
-        showLandingNotice(res?.error || 'Unable to join room.', true);
-        return;
+    socket.emit(
+      'join-room',
+      {
+        roomCode,
+        displayName,
+        accessToken: authSession?.access_token || ''
+      },
+      (res) => {
+        if (!res || !res.ok) {
+          showBannerNotice(landingAlert, res?.error || 'Unable to join room.', true);
+          return;
+        }
+        enterRoomUI({
+          roomCode: res.roomCode,
+          roomTitle: res.roomTitle,
+          selfSocketId: res.selfId,
+          role: res.role,
+          state: res.state,
+          participantsList: res.participants,
+          initialMediaState: res.mediaState
+        });
       }
-      enterRoomUI({
-        roomCode: res.roomCode,
-        selfSocketId: res.selfId,
-        role: res.role,
-        state: res.state,
-        participantsList: res.participants,
-        initialMediaState: res.mediaState
-      });
-    });
+    );
   });
 
   leaveRoomBtn.addEventListener('click', () => {
@@ -770,7 +1542,6 @@
     myRoleBadge.textContent = getRoleLabel(currentRole);
     myRoleBadge.className = `role-badge role-${currentRole}`;
 
-    // Mode toggle permissions
     modeVideoBtn.disabled = !allowed && screenActive;
     if (!supportsDisplayMedia) {
       modeScreenBtn.disabled = true;
@@ -787,7 +1558,6 @@
 
     screenshareTipToggleBtn.hidden = !allowed;
 
-    // Video loader bar permissions & visibility
     videoLoaderForm.hidden = screenActive;
     videoUrlInput.disabled = !allowed;
     loadVideoBtn.disabled = !allowed;
@@ -796,7 +1566,6 @@
       ? 'Paste a YouTube link or direct .mp4 / .webm video URL...'
       : 'Ask the host for control to load a video URL';
 
-    // Playback controls bar switching between Shared Video and Live Screen Share
     timelineRow.hidden = screenActive;
     syncedControlsGroup.hidden = screenActive;
     screenViewerNote.hidden = !screenActive;
@@ -817,7 +1586,6 @@
   }
 
   function updateVoiceAndStageModeUI() {
-    // 1. Voice Bar UI
     const activeVoiceCount = mediaState.voiceUsers.length;
     voiceCountPill.textContent = `${activeVoiceCount} active`;
     voiceCountPill.classList.toggle('has-active', activeVoiceCount > 0);
@@ -836,12 +1604,10 @@
         : 'Mute Mic';
     selfHostMutedBadge.hidden = !(inVoice && hostMuted);
 
-    // 2. >6 Users Mesh Bandwidth Note
     const screenMeshCount = mediaState.screenSharerId ? participants.length : 0;
     const peakMeshUsers = Math.max(activeVoiceCount, screenMeshCount);
     meshBandwidthNote.hidden = peakMeshUsers <= 6;
 
-    // 3. Stage Mode & Screen Share Stage Layer
     const screenActive = isScreenShareActive();
     const amSharing = screenActive && mediaState.screenSharerId === selfId;
 
@@ -936,6 +1702,13 @@
         nameLine.append(youTag);
       }
 
+      if (person.isGuest) {
+        const guestTag = document.createElement('span');
+        guestTag.className = 'guest-badge';
+        guestTag.textContent = 'Guest';
+        nameLine.append(guestTag);
+      }
+
       const roleBadge = document.createElement('span');
       roleBadge.className = `role-badge role-${person.role}`;
       roleBadge.textContent = getRoleLabel(person.role);
@@ -943,7 +1716,6 @@
 
       info.append(nameLine);
 
-      // Secondary status line for Sharing + Voice Mic badges
       const statusLine = document.createElement('div');
       statusLine.className = 'participant-status-line';
 
@@ -971,7 +1743,6 @@
 
       li.append(info);
 
-      // Host-only moderation actions for other participants
       if (currentRole === 'host' && person.id !== selfId) {
         const actions = document.createElement('div');
         actions.className = 'participant-actions';
@@ -1019,9 +1790,6 @@
     participantsListEl.replaceChildren(...rows);
   }
 
-  /**
-   * Updates speaking classes and mic badges in-place so Host action buttons never drop clicks.
-   */
   function updateSpeakingDOMInPlace() {
     for (const person of participants) {
       const row = participantsListEl.querySelector(`[data-participant-id="${CSS.escape(person.id)}"]`);
@@ -1089,7 +1857,6 @@
     return average > SPEAKING_THRESHOLD;
   }
 
-  // Sample Web Audio Analysers every 180ms for active-speaker highlighting
   setInterval(() => {
     if (!currentRoomCode || mediaState.voiceUsers.length === 0) {
       if (speakingPeerIds.size > 0) {
@@ -1101,7 +1868,6 @@
 
     let changed = false;
 
-    // 1. Check local microphone
     const selfWasSpeaking = speakingPeerIds.has(selfId);
     const selfNowSpeaking =
       inVoice &&
@@ -1115,7 +1881,6 @@
       else speakingPeerIds.delete(selfId);
     }
 
-    // 2. Check each remote voice peer
     for (const [peerId, entry] of voicePeers.entries()) {
       const peerVoiceInfo = getVoiceRecord(peerId);
       const wasSpeaking = speakingPeerIds.has(peerId);
@@ -1185,7 +1950,6 @@
       audioEl.srcObject = remoteStream;
       audioEl.play().catch(() => {});
 
-      // Attach Web Audio API AnalyserNode for remote speaker highlighting
       if (!peerEntry.analyser) {
         const nodes = createStreamAnalyser(remoteStream);
         if (nodes) {
@@ -1227,7 +1991,7 @@
       entry.sourceNode?.disconnect();
       entry.analyser?.disconnect();
     } catch {
-      // Ignore Web Audio disconnect errors
+      // Ignore
     }
 
     if (entry.audioEl) {
@@ -1242,7 +2006,7 @@
       entry.pc.onconnectionstatechange = null;
       entry.pc.close();
     } catch {
-      // Ignore already closed RTCPeerConnection
+      // Ignore
     }
   }
 
@@ -1289,7 +2053,7 @@
     if (inVoice || !currentRoomCode) return;
 
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-      showToast('Voice chat requires HTTPS or localhost with microphone support.');
+      showToast('Voice chat requires HTTPS or a local browser with microphone support.');
       return;
     }
 
@@ -1412,7 +2176,7 @@
       pc.onconnectionstatechange = null;
       pc.close();
     } catch {
-      // Ignore already closed RTCPeerConnection
+      // Ignore
     }
   }
 
@@ -1479,7 +2243,6 @@
 
     if (localScreenStream) return;
 
-    // Show concise audio/permissions helper notice right when starting
     screenshareTipBanner.hidden = false;
 
     try {
@@ -1724,7 +2487,7 @@
     try {
       await createScreenOfferForViewer(viewerId);
     } catch {
-      // Ignore failed viewer connection
+      // Ignore
     }
   });
 
@@ -1736,7 +2499,6 @@
   });
 
   socket.on('screenshare-stopped', () => {
-    // Ensure local stream and screen peer connections are closed cleanly
     stopLocalScreenShare(false);
     closeAllScreenPeers();
     mediaState.screenSharerId = null;
@@ -2350,6 +3112,13 @@
     }
   });
 
+  // Re-sync auth token automatically if Socket.io reconnects after brief network blip
+  socket.on('connect', () => {
+    if (authSession?.access_token) {
+      socket.emit('auth-sync', { accessToken: authSession.access_token });
+    }
+  });
+
   // ==================== INBOUND PHASE 1 SOCKET EVENTS ====================
   socket.on('stateUpdate', ({ state } = {}) => {
     if (!state) return;
@@ -2400,4 +3169,7 @@
   socket.on('kicked', ({ message } = {}) => {
     resetToLanding(message || 'You were removed from the room by the Host.');
   });
+
+  // Restore saved session on boot
+  restoreSessionOnLoad();
 })();
