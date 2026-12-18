@@ -20,7 +20,7 @@
           </div>
           <div>
             <h1>WatchTogether</h1>
-            <p class="brand-subtitle">Watch YouTube &amp; HTML5 videos in real-time sync with friends.</p>
+            <p class="brand-subtitle">Watch YouTube &amp; HTML5 videos, talk on voice, and share your screen in real time.</p>
           </div>
         </div>
 
@@ -137,8 +137,79 @@
       </header>
 
       <div id="room-workspace" class="room-workspace">
-        <!-- Left Column: Video Loader + Stage + Synced Controls -->
+        <!-- Left Column: Stage Mode Toolbar + Video Loader + Stage + Synced Controls -->
         <section class="player-column" aria-label="Video player and synced controls">
+          <!-- Phase 2: Stage Source Mode Toggle (Shared Video vs Share Screen) -->
+          <div id="stage-mode-bar" class="stage-mode-bar">
+            <div class="mode-toggle-group" role="group" aria-label="Stage source mode">
+              <button
+                type="button"
+                id="mode-video-btn"
+                class="mode-btn is-active"
+                aria-pressed="true"
+              >
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+                  <polygon points="10 9 15 12 10 15 10 9" fill="currentColor"></polygon>
+                </svg>
+                <span>Shared Video</span>
+              </button>
+
+              <button
+                type="button"
+                id="mode-screen-btn"
+                class="mode-btn"
+                aria-pressed="false"
+                aria-describedby="screenshare-unsupported-note"
+              >
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                  <line x1="8" y1="21" x2="16" y2="21"></line>
+                  <line x1="12" y1="17" x2="12" y2="21"></line>
+                </svg>
+                <span id="mode-screen-btn-text">Share Screen</span>
+              </button>
+            </div>
+
+            <div class="stage-mode-right">
+              <span id="screenshare-unsupported-note" class="mode-subtle-note" hidden>
+                Screen sharing requires a desktop browser
+              </span>
+
+              <button
+                type="button"
+                id="screenshare-tip-toggle-btn"
+                class="btn btn-ghost btn-sm"
+              >
+                Screen Audio Tip
+              </button>
+
+              <button
+                type="button"
+                id="stop-screenshare-toolbar-btn"
+                class="btn btn-danger-outline btn-sm"
+                hidden
+              >
+                Stop Sharing
+              </button>
+            </div>
+          </div>
+
+          <!-- Concise Screen Share Helper Tip -->
+          <div id="screenshare-tip-banner" class="screenshare-tip-banner" hidden>
+            <p>
+              <strong>Tip:</strong> choose 'Share tab audio' or 'Share system audio' if sharing a video. Only share content you have permission to share—some protected sites may appear blank.
+            </p>
+            <button
+              type="button"
+              id="dismiss-screenshare-tip-btn"
+              class="toast-close"
+              aria-label="Dismiss screen share tip"
+            >
+              ×
+            </button>
+          </div>
+
           <form id="video-loader-form" class="video-loader-bar">
             <div class="url-input-wrap">
               <label for="video-url-input" class="sr-only">YouTube URL or direct HTML5 video URL</label>
@@ -157,14 +228,13 @@
                 type="button"
                 id="sample-mp4-btn"
                 class="btn btn-ghost btn-sm"
-                title="Load a sample direct MP4 video"
               >
                 Sample MP4
               </button>
             </div>
           </form>
 
-          <!-- 16:9 Responsive Video Stage -->
+          <!-- 16:9 Responsive Video & Screen Share Stage -->
           <div id="video-stage" class="video-stage">
             <div id="empty-player-state" class="empty-player-state">
               <div class="empty-icon" aria-hidden="true">
@@ -175,7 +245,7 @@
               </div>
               <h2>Ready to Watch Together</h2>
               <p id="empty-player-hint">
-                Paste a YouTube URL or a direct <code>.mp4</code> / <code>.webm</code> link above to start synced playback.
+                Paste a YouTube URL or a direct <code>.mp4</code> / <code>.webm</code> link above, or share a desktop tab.
               </p>
             </div>
 
@@ -195,6 +265,65 @@
               hidden
             ></video>
 
+            <!-- Phase 2: Live Desktop Screen Share Layer -->
+            <div id="screen-stage-layer" class="media-layer screen-stage-layer" hidden>
+              <div class="screen-live-badge-wrap">
+                <span id="screen-sharer-badge" class="screen-live-badge">
+                  Live Screen Share
+                </span>
+              </div>
+
+              <!-- Remote viewer live video feed -->
+              <video
+                id="screen-remote-player"
+                class="media-layer screen-remote-player"
+                width="1280"
+                height="720"
+                autoplay
+                playsinline
+                hidden
+              ></video>
+
+              <!-- Local sharer anti-mirror status card -->
+              <div id="screen-local-sharer-panel" class="screen-sharer-panel" hidden>
+                <div class="empty-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                    <line x1="8" y1="21" x2="16" y2="21"></line>
+                    <line x1="12" y1="17" x2="12" y2="21"></line>
+                  </svg>
+                </div>
+                <h2>You are sharing your screen</h2>
+                <p>Local preview is hidden by default to prevent an infinite mirror effect.</p>
+                <video
+                  id="screen-local-preview"
+                  class="screen-local-preview"
+                  width="320"
+                  height="180"
+                  muted
+                  autoplay
+                  playsinline
+                  hidden
+                ></video>
+                <div class="sharer-panel-actions">
+                  <button
+                    type="button"
+                    id="toggle-local-preview-btn"
+                    class="btn btn-secondary btn-sm"
+                  >
+                    Show Muted Preview
+                  </button>
+                  <button
+                    type="button"
+                    id="stop-screenshare-stage-btn"
+                    class="btn btn-primary btn-sm"
+                  >
+                    Stop Sharing
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <!-- Click shield for Viewers so direct clicks don't locally desync YouTube iframe -->
             <div id="viewer-shield" class="viewer-shield" hidden></div>
 
@@ -208,7 +337,7 @@
 
           <!-- Unified Synced Controls Bar -->
           <div class="controls-card" role="toolbar" aria-label="Playback controls">
-            <div class="timeline-row">
+            <div id="timeline-row" class="timeline-row">
               <span id="current-time-label" class="time-readout">0:00</span>
               <label for="seek-slider" class="sr-only">Video timeline position</label>
               <input
@@ -225,8 +354,8 @@
             </div>
 
             <div class="controls-row">
-              <!-- Synced Room Controls (Host & Co-Host) -->
-              <div class="controls-group synced-controls-group">
+              <!-- Synced Room Controls (Host & Co-Host, shown in Shared Video mode) -->
+              <div id="synced-controls-group" class="controls-group synced-controls-group">
                 <button
                   type="button"
                   id="play-pause-btn"
@@ -284,6 +413,11 @@
                 </span>
               </div>
 
+              <!-- Shown instead of video timeline controls while a screen share is active -->
+              <div id="screen-viewer-note" class="screen-viewer-note" hidden>
+                Live screen share — the sharer controls playback directly on their own screen.
+              </div>
+
               <!-- Local Viewer Controls (Always enabled for everyone) -->
               <div class="controls-group local-controls-group">
                 <span id="sync-status-pill" class="sync-pill">Synced</span>
@@ -335,8 +469,50 @@
           </div>
         </section>
 
-        <!-- Right Column: Collapsible Tabbed Sidebar (Chat / Participants) -->
-        <aside id="room-sidebar" class="room-sidebar" aria-label="Chat and participants">
+        <!-- Right Column: Compact Voice Bar + Collapsible Tabbed Sidebar (Chat / Participants) -->
+        <aside id="room-sidebar" class="room-sidebar" aria-label="Voice, chat, and participants">
+          <!-- Phase 2: Compact Voice Chat Bar -->
+          <div id="voice-bar" class="voice-bar" role="region" aria-label="Voice chat controls">
+            <div class="voice-bar-info">
+              <span class="voice-title">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                  <line x1="12" y1="19" x2="12" y2="23"></line>
+                  <line x1="8" y1="23" x2="16" y2="23"></line>
+                </svg>
+                Voice
+              </span>
+              <span id="voice-count-pill" class="voice-count-pill">0 active</span>
+              <span id="self-host-muted-badge" class="mic-badge mic-badge-host-muted" hidden>
+                Muted by host
+              </span>
+            </div>
+
+            <div class="voice-bar-actions">
+              <button
+                type="button"
+                id="voice-mute-btn"
+                class="btn btn-secondary btn-sm"
+                hidden
+              >
+                Mute Mic
+              </button>
+              <button
+                type="button"
+                id="voice-join-leave-btn"
+                class="btn btn-primary btn-sm"
+              >
+                Join Voice
+              </button>
+            </div>
+          </div>
+
+          <!-- Subtle non-blocking bandwidth note when >6 users join P2P mesh -->
+          <div id="mesh-bandwidth-note" class="mesh-bandwidth-note" hidden>
+            Large peer-to-peer session (7+ users): direct WebRTC mesh uses higher upload bandwidth as rooms grow.
+          </div>
+
           <div
             class="sidebar-tablist"
             role="tablist"
@@ -380,7 +556,7 @@
                     placeholder="Send a message..."
                     autocomplete="off"
                   >
-                  <button type="submit" class="btn btn-primary">Send</button>
+                  <button type="submit" id="chat-send-btn" class="btn btn-primary">Send</button>
                 </form>
               </div>
             </div>
@@ -394,7 +570,7 @@
             >
               <div class="panel-inner participants-panel-inner">
                 <p id="host-controls-hint" class="panel-hint" hidden>
-                  You are the Host. Toggle <strong>Can Control</strong> to make any viewer a Co-Host.
+                  You are the Host. Grant <strong>Can Control</strong> for Co-Host access, or moderate voice and room members.
                 </p>
                 <ul id="participants-list" class="participants-list" aria-label="Participants in room"></ul>
               </div>
@@ -404,11 +580,48 @@
       </div>
     </div>
 
-    <!-- Subtle Legal / Sharing Footer -->
+    <!-- Subtle Legal / Sharing Footer + Guidelines Modal Trigger -->
     <footer class="app-footer">
-      <p>Private co-watching room — please only share content you have the right to view and share.</p>
+      <p>
+        Private co-watching room — please only share content you have the right to view and share.
+        <button
+          type="button"
+          id="open-info-dialog-btn"
+          class="footer-link-btn"
+          command="show-modal"
+          commandfor="room-info-dialog"
+        >
+          Room Guidelines &amp; Host Controls
+        </button>
+      </p>
     </footer>
   </div>
+
+  <!-- Native Modal Dialog for Guidelines & Host Moderation Info -->
+  <dialog
+    id="room-info-dialog"
+    class="info-dialog"
+    closedby="any"
+    aria-labelledby="room-info-title"
+  >
+    <div class="dialog-content">
+      <h1 id="room-info-title">Room Guidelines &amp; Moderation</h1>
+      <p>
+        WatchTogether rooms are ephemeral, private sessions intended solely for co-watching and screen sharing content you have permission and the legal right to view and share.
+      </p>
+      <ul class="dialog-list">
+        <li><strong>Zero Server Recording:</strong> Rooms exist only in memory while active and disappear automatically when the last participant leaves. Voice and screen streams connect peer-to-peer via WebRTC.</li>
+        <li><strong>Co-Host Controls:</strong> The Host can toggle <em>Can Control</em> on any viewer to let them control video playback or share their desktop screen.</li>
+        <li><strong>Host Moderation:</strong> The Host can force-mute any participant's microphone in voice chat or kick disruptive users from the room at any time.</li>
+      </ul>
+      <form method="dialog" class="dialog-actions">
+        <button value="close" class="btn btn-primary" autofocus>Got it</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Hidden container for remote WebRTC voice <audio> elements -->
+  <div id="remote-audio-container" class="sr-only" aria-hidden="true"></div>
 
   <!-- Accessible Live Announcer & Toast Notification Region -->
   <p class="sr-only">Screen reader notifications</p>

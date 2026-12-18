@@ -3,7 +3,10 @@
 (() => {
   const SAMPLE_MP4_URL = 'https://media.w3.org/2010/05/sintel/trailer.mp4';
   const DRIFT_THRESHOLD_SECONDS = 2.0;
+  const DEFAULT_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+  const SPEAKING_THRESHOLD = 16;
 
+  // Same-origin Socket.io connection (works over HTTP locally and HTTPS/WSS on Render)
   const socket = io();
 
   // ==================== DOM ELEMENTS ====================
@@ -18,12 +21,21 @@
   const activeRoomCodeEl = document.getElementById('active-room-code');
   const myRoleBadge = document.getElementById('my-role-badge');
   const inviteUrlSource = document.getElementById('invite-url-source');
-  const copyInviteBtn = document.getElementById('copy-invite-btn');
   const copyInviteTip = document.getElementById('copy-invite-tip');
   const toggleSidebarBtn = document.getElementById('toggle-sidebar-btn');
   const toggleSidebarLabel = document.getElementById('toggle-sidebar-label');
   const leaveRoomBtn = document.getElementById('leave-room-btn');
   const roomWorkspace = document.getElementById('room-workspace');
+
+  // Phase 2: Stage mode bar & screen share elements
+  const modeVideoBtn = document.getElementById('mode-video-btn');
+  const modeScreenBtn = document.getElementById('mode-screen-btn');
+  const modeScreenBtnText = document.getElementById('mode-screen-btn-text');
+  const screenshareUnsupportedNote = document.getElementById('screenshare-unsupported-note');
+  const screenshareTipToggleBtn = document.getElementById('screenshare-tip-toggle-btn');
+  const screenshareTipBanner = document.getElementById('screenshare-tip-banner');
+  const dismissScreenshareTipBtn = document.getElementById('dismiss-screenshare-tip-btn');
+  const stopScreenshareToolbarBtn = document.getElementById('stop-screenshare-toolbar-btn');
 
   const videoLoaderForm = document.getElementById('video-loader-form');
   const videoUrlInput = document.getElementById('video-url-input');
@@ -39,6 +51,17 @@
   const autoplayBanner = document.getElementById('autoplay-banner');
   const autoplayResumeBtn = document.getElementById('autoplay-resume-btn');
 
+  const screenStageLayer = document.getElementById('screen-stage-layer');
+  const screenSharerBadge = document.getElementById('screen-sharer-badge');
+  const screenRemotePlayer = document.getElementById('screen-remote-player');
+  const screenLocalSharerPanel = document.getElementById('screen-local-sharer-panel');
+  const screenLocalPreview = document.getElementById('screen-local-preview');
+  const toggleLocalPreviewBtn = document.getElementById('toggle-local-preview-btn');
+  const stopScreenshareStageBtn = document.getElementById('stop-screenshare-stage-btn');
+
+  const timelineRow = document.getElementById('timeline-row');
+  const syncedControlsGroup = document.getElementById('synced-controls-group');
+  const screenViewerNote = document.getElementById('screen-viewer-note');
   const currentTimeLabel = document.getElementById('current-time-label');
   const durationLabel = document.getElementById('duration-label');
   const seekSlider = document.getElementById('seek-slider');
@@ -57,6 +80,16 @@
   const iconMuted = document.getElementById('icon-muted');
   const volumeSlider = document.getElementById('volume-slider');
   const fullscreenBtn = document.getElementById('fullscreen-btn');
+
+  // Phase 2: Voice bar & modal dialog elements
+  const voiceCountPill = document.getElementById('voice-count-pill');
+  const selfHostMutedBadge = document.getElementById('self-host-muted-badge');
+  const voiceMuteBtn = document.getElementById('voice-mute-btn');
+  const voiceJoinLeaveBtn = document.getElementById('voice-join-leave-btn');
+  const meshBandwidthNote = document.getElementById('mesh-bandwidth-note');
+  const remoteAudioContainer = document.getElementById('remote-audio-container');
+  const openInfoDialogBtn = document.getElementById('open-info-dialog-btn');
+  const roomInfoDialog = document.getElementById('room-info-dialog');
 
   const tabChat = document.getElementById('tab-chat');
   const tabParticipants = document.getElementById('tab-participants');
@@ -81,7 +114,7 @@
   let participants = [];
   let unreadChatCount = 0;
 
-  // Authoritative synced state reference from server
+  // Phase 1 synced video state
   let syncedState = {
     videoType: 'none',
     videoUrl: '',
@@ -91,7 +124,6 @@
     receivedAt: Date.now()
   };
 
-  // Active loaded source tracking to avoid reloading same URL unnecessarily
   let loadedSourceKey = '';
   let isUserSeeking = false;
   let localMuted = false;
@@ -104,7 +136,41 @@
   let pendingYouTubeVideoId = '';
   let ignoreYtEventsUntil = 0;
 
-  // ==================== INITIALIZATION & URL PARAMS ====================
+  // ==================== PHASE 2: WEBRTC & MEDIA STATE ====================
+  const supportsDisplayMedia = Boolean(
+    navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function'
+  );
+
+  // Two strictly separated RTCPeerConnection Maps so voice and screen never interfere
+  const voicePeers = new Map(); // peerId -> { pc, audioEl, analyser, dataArray, sourceNode }
+  const screenPeers = new Map(); // peerId -> RTCPeerConnection
+  const pendingIceCandidates = new Map(); // "${channel}:${peerId}" -> RTCIceCandidateInit[]
+
+  let cachedIceServers = null;
+
+  // Room-wide Phase 2 snapshot from server
+  let mediaState = {
+    voiceUsers: [], // [{ id, muted, hostMuted }]
+    screenSharerId: null,
+    screenSharerName: ''
+  };
+
+  // Local voice chat state
+  let inVoice = false;
+  let voiceMuted = false;
+  let hostMuted = false;
+  let localVoiceStream = null;
+  let audioContext = null;
+  let localVoiceAnalyser = null;
+  let localVoiceDataArray = null;
+  let localVoiceSourceNode = null;
+  const speakingPeerIds = new Set();
+
+  // Local desktop screen share state
+  let localScreenStream = null;
+  let showingLocalPreview = false;
+
+  // ==================== INITIALIZATION & PROGRESSIVE ENHANCEMENT ====================
   const savedName = sessionStorage.getItem('watchtogether_display_name');
   if (savedName) {
     displayNameInput.value = savedName;
@@ -121,7 +187,35 @@
     displayNameInput.focus();
   }
 
-  // Expose callback required by https://www.youtube.com/iframe_api
+  if (!supportsDisplayMedia) {
+    modeScreenBtn.disabled = true;
+    modeScreenBtn.title = 'Screen sharing requires a desktop browser';
+    screenshareUnsupportedNote.hidden = false;
+  }
+
+  // Native <dialog> fallback for browsers without Invoker Commands or closedby="any"
+  if (!('commandForElement' in HTMLButtonElement.prototype) && openInfoDialogBtn && roomInfoDialog) {
+    openInfoDialogBtn.addEventListener('click', () => {
+      roomInfoDialog.showModal();
+    });
+  }
+
+  if (!('closedBy' in HTMLDialogElement.prototype) && roomInfoDialog) {
+    const isOutsideDialog = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    roomInfoDialog.addEventListener('pointerdown', (e) => {
+      pressedOutside = isOutsideDialog(e, roomInfoDialog);
+    });
+    roomInfoDialog.addEventListener('pointerup', (e) => {
+      if (pressedOutside && isOutsideDialog(e, roomInfoDialog)) {
+        roomInfoDialog.close();
+      }
+    });
+  }
+
   window.onYouTubeIframeAPIReady = () => {
     ytApiReady = true;
     if (pendingYouTubeVideoId) {
@@ -132,6 +226,10 @@
   // ==================== HELPERS ====================
   function canControl() {
     return currentRole === 'host' || currentRole === 'cohost';
+  }
+
+  function isScreenShareActive() {
+    return Boolean(mediaState.screenSharerId);
   }
 
   function formatTime(seconds) {
@@ -162,9 +260,10 @@
     return 'Viewer';
   }
 
-  /**
-   * Computes the expected current playback timestamp from the last server sync.
-   */
+  function getVoiceRecord(userId) {
+    return mediaState.voiceUsers.find((v) => v.id === userId) || null;
+  }
+
   function getExpectedTimestamp() {
     if (syncedState.videoType === 'none') return 0;
     if (!syncedState.isPlaying) return syncedState.timestamp;
@@ -172,9 +271,6 @@
     return syncedState.timestamp + elapsedSeconds * syncedState.playbackRate;
   }
 
-  /**
-   * Extracts an 11-character YouTube video ID if the URL is a YouTube link.
-   */
   function extractYouTubeId(rawUrl) {
     let parsed;
     try {
@@ -207,9 +303,6 @@
     return /^[a-zA-Z0-9_-]{11}$/.test(candidate) ? candidate : null;
   }
 
-  /**
-   * Classifies a user-entered URL into YouTube or direct HTML5 video.
-   */
   function parseVideoInput(rawInput) {
     const trimmed = String(rawInput || '').trim();
     if (!trimmed) return null;
@@ -257,6 +350,55 @@
     return name;
   }
 
+  // ==================== ICE SERVERS FETCH ====================
+  async function getIceServers() {
+    if (cachedIceServers) return cachedIceServers;
+    try {
+      const res = await fetch('/api/ice-servers');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          cachedIceServers = data.iceServers;
+          return cachedIceServers;
+        }
+      }
+    } catch {
+      // Fall back to default public STUN server
+    }
+    cachedIceServers = DEFAULT_ICE_SERVERS;
+    return cachedIceServers;
+  }
+
+  async function queueOrAddIceCandidate(channel, peerId, pc, candidate) {
+    const key = `${channel}:${peerId}`;
+    if (pc && pc.remoteDescription && pc.remoteDescription.type) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // Ignore stale candidate after connection teardown
+      }
+    } else {
+      const list = pendingIceCandidates.get(key) || [];
+      list.push(candidate);
+      pendingIceCandidates.set(key, list);
+    }
+  }
+
+  async function flushQueuedIceCandidates(channel, peerId, pc) {
+    const key = `${channel}:${peerId}`;
+    const queued = pendingIceCandidates.get(key);
+    if (!queued || queued.length === 0) return;
+    pendingIceCandidates.delete(key);
+
+    for (const candidate of queued) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // Ignore invalid/stale candidate
+      }
+    }
+  }
+
   // ==================== TOAST NOTIFICATIONS ====================
   let lastAnnouncedText = '';
 
@@ -278,7 +420,6 @@
 
     announceForScreenReader(message);
 
-    // Keep stack tidy (max 4 visible toasts)
     while (toastRegion.children.length >= 4) {
       toastRegion.firstElementChild.remove();
     }
@@ -327,7 +468,7 @@
     scheduleDismiss();
   }
 
-  // ==================== COPY INVITE LINK (MODERN WEB GUIDANCE) ====================
+  // ==================== COPY INVITE LINK ====================
   const copyTimers = new WeakMap();
   let lastCopyFeedback = '';
 
@@ -412,7 +553,14 @@
   }
 
   // ==================== ROOM ENTRY / EXIT UI ====================
-  function enterRoomUI({ roomCode, selfSocketId, role, state, participantsList }) {
+  function enterRoomUI({
+    roomCode,
+    selfSocketId,
+    role,
+    state,
+    participantsList,
+    initialMediaState
+  }) {
     currentRoomCode = roomCode;
     selfId = selfSocketId;
     currentRole = role;
@@ -420,7 +568,12 @@
     loadedSourceKey = '';
     unreadChatCount = 0;
 
-    // Update browser URL with shareable ?room=CODE query parameter
+    mediaState = initialMediaState || {
+      voiceUsers: [],
+      screenSharerId: null,
+      screenSharerName: ''
+    };
+
     const shareUrl = new URL(window.location.href);
     shareUrl.searchParams.set('room', roomCode);
     window.history.replaceState({}, '', shareUrl);
@@ -434,18 +587,37 @@
     roomView.hidden = false;
     showLandingNotice('');
 
+    // Reset sidebar to active Chat tab on room entry
+    activateSidebarTab(tabChat);
+
+    // Warm ICE server cache asynchronously
+    getIceServers();
+
     renderParticipants();
+    updateVoiceAndStageModeUI();
     updateRoleAndPermissionsUI();
     applyServerPlaybackState(state, { forceSeek: true });
   }
 
   function resetToLanding(alertMessage = '') {
+    cleanupLocalVoice(false);
+    stopLocalScreenShare(false);
+    closeAllScreenPeers();
     stopAllPlayers();
+
     currentRoomCode = '';
     selfId = '';
     currentRole = 'viewer';
     participants = [];
     loadedSourceKey = '';
+    pendingIceCandidates.clear();
+
+    mediaState = {
+      voiceUsers: [],
+      screenSharerId: null,
+      screenSharerName: ''
+    };
+
     syncedState = {
       videoType: 'none',
       videoUrl: '',
@@ -462,6 +634,7 @@
     chatMessagesEl.replaceChildren();
     participantsListEl.replaceChildren();
     toastRegion.replaceChildren();
+    screenshareTipBanner.hidden = true;
 
     roomView.hidden = true;
     landingView.hidden = false;
@@ -485,7 +658,8 @@
         selfSocketId: res.selfId,
         role: res.role,
         state: res.state,
-        participantsList: res.participants
+        participantsList: res.participants,
+        initialMediaState: res.mediaState
       });
     });
   });
@@ -516,17 +690,19 @@
         selfSocketId: res.selfId,
         role: res.role,
         state: res.state,
-        participantsList: res.participants
+        participantsList: res.participants,
+        initialMediaState: res.mediaState
       });
     });
   });
 
   leaveRoomBtn.addEventListener('click', () => {
+    cleanupLocalVoice(true);
+    stopLocalScreenShare(true);
     socket.emit('leaveRoom');
     resetToLanding('');
   });
 
-  // Collapsible right sidebar
   toggleSidebarBtn.addEventListener('click', () => {
     const collapsed = roomWorkspace.classList.toggle('sidebar-collapsed');
     toggleSidebarBtn.setAttribute('aria-expanded', String(!collapsed));
@@ -547,11 +723,14 @@
     }
 
     if (selectedTab === tabChat) {
-      panelChat.hidden = false;
+      panelChat.removeAttribute('hidden');
       panelParticipants.setAttribute('hidden', 'until-found');
       clearUnreadChat();
+      requestAnimationFrame(() => {
+        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      });
     } else {
-      panelParticipants.hidden = false;
+      panelParticipants.removeAttribute('hidden');
       panelChat.setAttribute('hidden', 'until-found');
     }
 
@@ -569,7 +748,6 @@
   tabChat.addEventListener('click', () => activateSidebarTab(tabChat));
   tabParticipants.addEventListener('click', () => activateSidebarTab(tabParticipants));
 
-  // Keyboard arrow navigation fallback for browsers without native focusgroup
   for (const tab of sidebarTabs) {
     tab.addEventListener('keydown', (event) => {
       if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
@@ -580,19 +758,37 @@
     });
   }
 
-  // Sync tab state if browser find-in-page reveals a hidden="until-found" panel
   panelChat.addEventListener('beforematch', () => activateSidebarTab(tabChat));
   panelParticipants.addEventListener('beforematch', () => activateSidebarTab(tabParticipants));
 
-  // ==================== ROLES & PERMISSIONS UI ====================
+  // ==================== ROLES, STAGE MODE & PARTICIPANTS UI ====================
   function updateRoleAndPermissionsUI() {
     const allowed = canControl();
     const hasVideo = syncedState.videoType !== 'none';
+    const screenActive = isScreenShareActive();
 
     myRoleBadge.textContent = getRoleLabel(currentRole);
     myRoleBadge.className = `role-badge role-${currentRole}`;
 
-    // Video loader bar permissions
+    // Mode toggle permissions
+    modeVideoBtn.disabled = !allowed && screenActive;
+    if (!supportsDisplayMedia) {
+      modeScreenBtn.disabled = true;
+      modeScreenBtn.title = 'Screen sharing requires a desktop browser';
+    } else {
+      const otherIsSharing = screenActive && mediaState.screenSharerId !== selfId;
+      modeScreenBtn.disabled = !allowed || otherIsSharing;
+      modeScreenBtn.title = !allowed
+        ? 'Ask the host for Co-Host control to share your screen'
+        : otherIsSharing
+          ? `${mediaState.screenSharerName} is currently sharing their screen`
+          : '';
+    }
+
+    screenshareTipToggleBtn.hidden = !allowed;
+
+    // Video loader bar permissions & visibility
+    videoLoaderForm.hidden = screenActive;
     videoUrlInput.disabled = !allowed;
     loadVideoBtn.disabled = !allowed;
     sampleMp4Btn.disabled = !allowed;
@@ -600,7 +796,11 @@
       ? 'Paste a YouTube link or direct .mp4 / .webm video URL...'
       : 'Ask the host for control to load a video URL';
 
-    // Playback controls permissions
+    // Playback controls bar switching between Shared Video and Live Screen Share
+    timelineRow.hidden = screenActive;
+    syncedControlsGroup.hidden = screenActive;
+    screenViewerNote.hidden = !screenActive;
+
     playPauseBtn.disabled = !allowed || !hasVideo;
     rewindBtn.disabled = !allowed || !hasVideo;
     forwardBtn.disabled = !allowed || !hasVideo;
@@ -608,20 +808,115 @@
     speedSelect.disabled = !allowed || !hasVideo;
 
     viewerLockHint.hidden = allowed;
-    viewerShield.hidden = allowed || !hasVideo;
+    viewerShield.hidden = allowed || !hasVideo || screenActive;
     hostControlsHint.hidden = currentRole !== 'host';
 
     emptyPlayerHint.textContent = allowed
-      ? 'Paste a YouTube URL or a direct .mp4 / .webm link above to start synced playback.'
-      : 'Waiting for the Host or a Co-Host to load a video...';
+      ? 'Paste a YouTube URL or a direct .mp4 / .webm link above, or click Share Screen on desktop.'
+      : 'Waiting for the Host or a Co-Host to load a video or share their screen...';
+  }
+
+  function updateVoiceAndStageModeUI() {
+    // 1. Voice Bar UI
+    const activeVoiceCount = mediaState.voiceUsers.length;
+    voiceCountPill.textContent = `${activeVoiceCount} active`;
+    voiceCountPill.classList.toggle('has-active', activeVoiceCount > 0);
+
+    voiceJoinLeaveBtn.textContent = inVoice ? 'Leave Voice' : 'Join Voice';
+    voiceJoinLeaveBtn.className = inVoice
+      ? 'btn btn-danger-outline btn-sm'
+      : 'btn btn-primary btn-sm';
+
+    voiceMuteBtn.hidden = !inVoice;
+    voiceMuteBtn.disabled = hostMuted;
+    voiceMuteBtn.textContent = hostMuted
+      ? 'Muted'
+      : voiceMuted
+        ? 'Unmute Mic'
+        : 'Mute Mic';
+    selfHostMutedBadge.hidden = !(inVoice && hostMuted);
+
+    // 2. >6 Users Mesh Bandwidth Note
+    const screenMeshCount = mediaState.screenSharerId ? participants.length : 0;
+    const peakMeshUsers = Math.max(activeVoiceCount, screenMeshCount);
+    meshBandwidthNote.hidden = peakMeshUsers <= 6;
+
+    // 3. Stage Mode & Screen Share Stage Layer
+    const screenActive = isScreenShareActive();
+    const amSharing = screenActive && mediaState.screenSharerId === selfId;
+
+    modeVideoBtn.classList.toggle('is-active', !screenActive);
+    modeVideoBtn.setAttribute('aria-pressed', String(!screenActive));
+
+    modeScreenBtn.classList.toggle('is-active', screenActive);
+    modeScreenBtn.setAttribute('aria-pressed', String(screenActive));
+    modeScreenBtnText.textContent = amSharing ? 'Sharing Screen' : 'Share Screen';
+
+    stopScreenshareToolbarBtn.hidden = !(
+      amSharing ||
+      (screenActive && currentRole === 'host')
+    );
+
+    if (screenActive) {
+      pauseSharedVideoForScreenShare();
+      screenStageLayer.hidden = false;
+      const sharerLabel = amSharing
+        ? 'You are sharing your screen'
+        : `${mediaState.screenSharerName || 'Host'} is sharing their screen`;
+      screenSharerBadge.textContent = sharerLabel;
+
+      screenLocalSharerPanel.hidden = !amSharing;
+      screenRemotePlayer.hidden = amSharing;
+
+      if (!amSharing) {
+        screenViewerNote.textContent = `Live screen share — ${mediaState.screenSharerName || 'the sharer'} controls playback directly on their own screen.`;
+      } else {
+        screenViewerNote.textContent = 'You are broadcasting your screen to the room.';
+      }
+
+      syncStatusPill.textContent = 'Live Screen';
+      syncStatusPill.classList.add('live-screen');
+      syncStatusPill.classList.remove('resyncing');
+    } else {
+      screenStageLayer.hidden = true;
+      screenLocalSharerPanel.hidden = true;
+      screenRemotePlayer.hidden = true;
+      syncStatusPill.textContent = 'Synced';
+      syncStatusPill.classList.remove('live-screen');
+    }
+
+    updateRoleAndPermissionsUI();
+  }
+
+  function formatMicBadgeState(userId, voiceInfo) {
+    if (!voiceInfo) return null;
+    if (voiceInfo.hostMuted) {
+      return { text: 'Muted by host', className: 'mic-badge mic-badge-host-muted' };
+    }
+    if (voiceInfo.muted) {
+      return { text: 'Muted', className: 'mic-badge mic-badge-muted' };
+    }
+    if (speakingPeerIds.has(userId)) {
+      return { text: 'Speaking', className: 'mic-badge mic-badge-speaking' };
+    }
+    return { text: 'In Voice', className: 'mic-badge mic-badge-active' };
   }
 
   function renderParticipants() {
     participantsCountBadge.textContent = String(participants.length);
 
     const rows = participants.map((person) => {
+      const voiceInfo = getVoiceRecord(person.id);
+      const isSharer = mediaState.screenSharerId === person.id;
+      const isSpeaking =
+        Boolean(voiceInfo) &&
+        !voiceInfo.muted &&
+        !voiceInfo.hostMuted &&
+        speakingPeerIds.has(person.id);
+
       const li = document.createElement('li');
-      li.className = 'participant-row';
+      li.className = isSpeaking ? 'participant-row is-speaking' : 'participant-row';
+      li.dataset.participantId = person.id;
 
       const info = document.createElement('div');
       info.className = 'participant-info';
@@ -641,23 +936,64 @@
         nameLine.append(youTag);
       }
 
-      const badge = document.createElement('span');
-      badge.className = `role-badge role-${person.role}`;
-      badge.textContent = getRoleLabel(person.role);
-      nameLine.append(badge);
+      const roleBadge = document.createElement('span');
+      roleBadge.className = `role-badge role-${person.role}`;
+      roleBadge.textContent = getRoleLabel(person.role);
+      nameLine.append(roleBadge);
 
       info.append(nameLine);
+
+      // Secondary status line for Sharing + Voice Mic badges
+      const statusLine = document.createElement('div');
+      statusLine.className = 'participant-status-line';
+
+      if (isSharer) {
+        const shareBadge = document.createElement('span');
+        shareBadge.className = 'status-badge-sharing';
+        shareBadge.textContent = 'Sharing';
+        statusLine.append(shareBadge);
+      }
+
+      const micBadgeData = formatMicBadgeState(person.id, voiceInfo);
+      const micBadge = document.createElement('span');
+      micBadge.dataset.micBadgeFor = person.id;
+      if (micBadgeData) {
+        micBadge.className = micBadgeData.className;
+        micBadge.textContent = micBadgeData.text;
+      } else {
+        micBadge.hidden = true;
+      }
+      statusLine.append(micBadge);
+
+      if (isSharer || micBadgeData) {
+        info.append(statusLine);
+      }
+
       li.append(info);
 
-      // Host-only delegation & kick actions for other participants
+      // Host-only moderation actions for other participants
       if (currentRole === 'host' && person.id !== selfId) {
         const actions = document.createElement('div');
         actions.className = 'participant-actions';
 
+        if (voiceInfo) {
+          const hostMuteBtn = document.createElement('button');
+          hostMuteBtn.type = 'button';
+          hostMuteBtn.className = voiceInfo.hostMuted
+            ? 'btn btn-primary btn-xs'
+            : 'btn btn-secondary btn-xs';
+          hostMuteBtn.setAttribute('aria-pressed', String(voiceInfo.hostMuted));
+          hostMuteBtn.textContent = voiceInfo.hostMuted ? 'Unmute Allow' : 'Mute';
+          hostMuteBtn.addEventListener('click', () => {
+            socket.emit('host-mute-user', { targetId: person.id });
+          });
+          actions.append(hostMuteBtn);
+        }
+
         const toggleBtn = document.createElement('button');
         toggleBtn.type = 'button';
         const isCoHost = person.role === 'cohost';
-        toggleBtn.className = isCoHost ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
+        toggleBtn.className = isCoHost ? 'btn btn-primary btn-xs' : 'btn btn-secondary btn-xs';
         toggleBtn.setAttribute('aria-pressed', String(isCoHost));
         toggleBtn.textContent = isCoHost ? 'Can Control: ON' : 'Can Control';
         toggleBtn.addEventListener('click', () => {
@@ -666,7 +1002,7 @@
 
         const kickBtn = document.createElement('button');
         kickBtn.type = 'button';
-        kickBtn.className = 'btn btn-danger-outline btn-sm';
+        kickBtn.className = 'btn btn-danger-outline btn-xs';
         kickBtn.setAttribute('aria-label', `Kick ${person.name}`);
         kickBtn.textContent = 'Kick';
         kickBtn.addEventListener('click', () => {
@@ -683,6 +1019,754 @@
     participantsListEl.replaceChildren(...rows);
   }
 
+  /**
+   * Updates speaking classes and mic badges in-place so Host action buttons never drop clicks.
+   */
+  function updateSpeakingDOMInPlace() {
+    for (const person of participants) {
+      const row = participantsListEl.querySelector(`[data-participant-id="${CSS.escape(person.id)}"]`);
+      if (!row) continue;
+
+      const voiceInfo = getVoiceRecord(person.id);
+      const isSpeaking =
+        Boolean(voiceInfo) &&
+        !voiceInfo.muted &&
+        !voiceInfo.hostMuted &&
+        speakingPeerIds.has(person.id);
+
+      row.classList.toggle('is-speaking', isSpeaking);
+
+      const micBadge = row.querySelector(`[data-mic-badge-for="${CSS.escape(person.id)}"]`);
+      if (micBadge && voiceInfo) {
+        const badgeData = formatMicBadgeState(person.id, voiceInfo);
+        if (badgeData) {
+          micBadge.hidden = false;
+          micBadge.className = badgeData.className;
+          micBadge.textContent = badgeData.text;
+        }
+      }
+    }
+  }
+
+  // ==================== PHASE 2: VOICE CHAT WEBRTC (`voicePeers`) ====================
+  function ensureAudioContext() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!audioContext) {
+      audioContext = new AudioCtx();
+    }
+    if (audioContext.state === 'suspended') {
+      audioContext.resume().catch(() => {});
+    }
+    return audioContext;
+  }
+
+  function createStreamAnalyser(stream) {
+    const ctx = ensureAudioContext();
+    if (!ctx || !stream || stream.getAudioTracks().length === 0) return null;
+    try {
+      const sourceNode = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.65;
+      sourceNode.connect(analyser);
+      const dataArray = new Uint8Array(analyser.frequencyBinCount);
+      return { sourceNode, analyser, dataArray };
+    } catch {
+      return null;
+    }
+  }
+
+  function isAnalyserSpeaking(analyser, dataArray) {
+    if (!analyser || !dataArray) return false;
+    analyser.getByteFrequencyData(dataArray);
+    let sum = 0;
+    const bins = Math.min(36, dataArray.length);
+    for (let i = 1; i < bins; i += 1) {
+      sum += dataArray[i];
+    }
+    const average = sum / Math.max(1, bins - 1);
+    return average > SPEAKING_THRESHOLD;
+  }
+
+  // Sample Web Audio Analysers every 180ms for active-speaker highlighting
+  setInterval(() => {
+    if (!currentRoomCode || mediaState.voiceUsers.length === 0) {
+      if (speakingPeerIds.size > 0) {
+        speakingPeerIds.clear();
+        updateSpeakingDOMInPlace();
+      }
+      return;
+    }
+
+    let changed = false;
+
+    // 1. Check local microphone
+    const selfWasSpeaking = speakingPeerIds.has(selfId);
+    const selfNowSpeaking =
+      inVoice &&
+      !voiceMuted &&
+      !hostMuted &&
+      isAnalyserSpeaking(localVoiceAnalyser, localVoiceDataArray);
+
+    if (selfNowSpeaking !== selfWasSpeaking) {
+      changed = true;
+      if (selfNowSpeaking) speakingPeerIds.add(selfId);
+      else speakingPeerIds.delete(selfId);
+    }
+
+    // 2. Check each remote voice peer
+    for (const [peerId, entry] of voicePeers.entries()) {
+      const peerVoiceInfo = getVoiceRecord(peerId);
+      const wasSpeaking = speakingPeerIds.has(peerId);
+      const nowSpeaking =
+        Boolean(peerVoiceInfo) &&
+        !peerVoiceInfo.muted &&
+        !peerVoiceInfo.hostMuted &&
+        isAnalyserSpeaking(entry.analyser, entry.dataArray);
+
+      if (nowSpeaking !== wasSpeaking) {
+        changed = true;
+        if (nowSpeaking) speakingPeerIds.add(peerId);
+        else speakingPeerIds.delete(peerId);
+      }
+    }
+
+    if (changed) {
+      updateSpeakingDOMInPlace();
+    }
+  }, 180);
+
+  async function createVoicePeerConnection(peerId, initiator) {
+    closeVoicePeer(peerId);
+
+    const iceServers = await getIceServers();
+    const pc = new RTCPeerConnection({ iceServers });
+
+    const peerEntry = {
+      pc,
+      audioEl: null,
+      analyser: null,
+      dataArray: null,
+      sourceNode: null
+    };
+    voicePeers.set(peerId, peerEntry);
+
+    if (localVoiceStream) {
+      for (const track of localVoiceStream.getAudioTracks()) {
+        pc.addTrack(track, localVoiceStream);
+      }
+    }
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        socket.emit('webrtc-ice-candidate', {
+          targetId: peerId,
+          channel: 'voice',
+          candidate: event.candidate
+        });
+      }
+    };
+
+    pc.ontrack = (event) => {
+      const [remoteStream] = event.streams;
+      if (!remoteStream) return;
+
+      let audioEl = peerEntry.audioEl;
+      if (!audioEl) {
+        audioEl = document.createElement('audio');
+        audioEl.autoplay = true;
+        audioEl.playsInline = true;
+        audioEl.dataset.voicePeer = peerId;
+        remoteAudioContainer.append(audioEl);
+        peerEntry.audioEl = audioEl;
+      }
+
+      audioEl.srcObject = remoteStream;
+      audioEl.play().catch(() => {});
+
+      // Attach Web Audio API AnalyserNode for remote speaker highlighting
+      if (!peerEntry.analyser) {
+        const nodes = createStreamAnalyser(remoteStream);
+        if (nodes) {
+          peerEntry.sourceNode = nodes.sourceNode;
+          peerEntry.analyser = nodes.analyser;
+          peerEntry.dataArray = nodes.dataArray;
+        }
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        closeVoicePeer(peerId);
+      }
+    };
+
+    if (initiator) {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit('webrtc-offer', {
+        targetId: peerId,
+        channel: 'voice',
+        sdp: pc.localDescription
+      });
+    }
+
+    return peerEntry;
+  }
+
+  function closeVoicePeer(peerId) {
+    const entry = voicePeers.get(peerId);
+    pendingIceCandidates.delete(`voice:${peerId}`);
+    speakingPeerIds.delete(peerId);
+    if (!entry) return;
+
+    voicePeers.delete(peerId);
+
+    try {
+      entry.sourceNode?.disconnect();
+      entry.analyser?.disconnect();
+    } catch {
+      // Ignore Web Audio disconnect errors
+    }
+
+    if (entry.audioEl) {
+      entry.audioEl.pause();
+      entry.audioEl.srcObject = null;
+      entry.audioEl.remove();
+    }
+
+    try {
+      entry.pc.onicecandidate = null;
+      entry.pc.ontrack = null;
+      entry.pc.onconnectionstatechange = null;
+      entry.pc.close();
+    } catch {
+      // Ignore already closed RTCPeerConnection
+    }
+  }
+
+  function cleanupLocalVoice(notifyServer = false) {
+    for (const peerId of Array.from(voicePeers.keys())) {
+      closeVoicePeer(peerId);
+    }
+    remoteAudioContainer.replaceChildren();
+
+    if (localVoiceSourceNode || localVoiceAnalyser) {
+      try {
+        localVoiceSourceNode?.disconnect();
+        localVoiceAnalyser?.disconnect();
+      } catch {
+        // Ignore
+      }
+      localVoiceSourceNode = null;
+      localVoiceAnalyser = null;
+      localVoiceDataArray = null;
+    }
+
+    if (localVoiceStream) {
+      for (const track of localVoiceStream.getTracks()) {
+        track.stop();
+      }
+      localVoiceStream = null;
+    }
+
+    const wasInVoice = inVoice;
+    inVoice = false;
+    voiceMuted = false;
+    hostMuted = false;
+    speakingPeerIds.delete(selfId);
+
+    if (notifyServer && wasInVoice && currentRoomCode) {
+      socket.emit('voice-leave');
+    }
+
+    updateVoiceAndStageModeUI();
+    renderParticipants();
+  }
+
+  async function joinVoiceChat() {
+    if (inVoice || !currentRoomCode) return;
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      showToast('Voice chat requires HTTPS or localhost with microphone support.');
+      return;
+    }
+
+    voiceJoinLeaveBtn.disabled = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false
+      });
+
+      localVoiceStream = stream;
+      inVoice = true;
+      voiceMuted = false;
+      hostMuted = false;
+
+      const localNodes = createStreamAnalyser(stream);
+      if (localNodes) {
+        localVoiceSourceNode = localNodes.sourceNode;
+        localVoiceAnalyser = localNodes.analyser;
+        localVoiceDataArray = localNodes.dataArray;
+      }
+
+      socket.emit('voice-join', { muted: false }, async (res) => {
+        voiceJoinLeaveBtn.disabled = false;
+        if (!res || !res.ok) {
+          cleanupLocalVoice(false);
+          showToast(res?.error || 'Could not join voice chat.');
+          return;
+        }
+
+        if (res.hostMuted) {
+          hostMuted = true;
+          voiceMuted = true;
+          for (const track of stream.getAudioTracks()) {
+            track.enabled = false;
+          }
+        }
+
+        if (res.mediaState) {
+          mediaState = res.mediaState;
+        }
+
+        updateVoiceAndStageModeUI();
+        renderParticipants();
+
+        const peers = Array.isArray(res.peers) ? res.peers : [];
+        for (const peerId of peers) {
+          try {
+            await createVoicePeerConnection(peerId, true);
+          } catch {
+            // Continue connecting to remaining peers
+          }
+        }
+      });
+    } catch (err) {
+      voiceJoinLeaveBtn.disabled = false;
+      const denied = err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
+      showToast(
+        denied
+          ? 'Microphone permission was denied. Allow mic access in your browser settings to join voice.'
+          : 'Could not access a microphone on this device.'
+      );
+    }
+  }
+
+  voiceJoinLeaveBtn.addEventListener('click', () => {
+    if (inVoice) {
+      cleanupLocalVoice(true);
+    } else {
+      joinVoiceChat();
+    }
+  });
+
+  voiceMuteBtn.addEventListener('click', () => {
+    if (!inVoice || !localVoiceStream) return;
+    if (hostMuted) {
+      showToast('You are currently muted by the Host.');
+      return;
+    }
+
+    voiceMuted = !voiceMuted;
+    for (const track of localVoiceStream.getAudioTracks()) {
+      track.enabled = !voiceMuted;
+    }
+
+    if (voiceMuted) {
+      speakingPeerIds.delete(selfId);
+    }
+
+    updateVoiceAndStageModeUI();
+    socket.emit('voice-toggle-mute', { muted: voiceMuted });
+  });
+
+  // ==================== PHASE 2: DESKTOP SCREEN SHARE (`screenPeers`) ====================
+  screenshareTipToggleBtn.addEventListener('click', () => {
+    screenshareTipBanner.hidden = !screenshareTipBanner.hidden;
+  });
+
+  dismissScreenshareTipBtn.addEventListener('click', () => {
+    screenshareTipBanner.hidden = true;
+  });
+
+  toggleLocalPreviewBtn.addEventListener('click', () => {
+    showingLocalPreview = !showingLocalPreview;
+    screenLocalPreview.hidden = !showingLocalPreview;
+    toggleLocalPreviewBtn.textContent = showingLocalPreview
+      ? 'Hide Muted Preview'
+      : 'Show Muted Preview';
+  });
+
+  function closeScreenPeer(peerId) {
+    const pc = screenPeers.get(peerId);
+    pendingIceCandidates.delete(`screen:${peerId}`);
+    if (!pc) return;
+    screenPeers.delete(peerId);
+
+    try {
+      pc.onicecandidate = null;
+      pc.ontrack = null;
+      pc.onconnectionstatechange = null;
+      pc.close();
+    } catch {
+      // Ignore already closed RTCPeerConnection
+    }
+  }
+
+  function closeAllScreenPeers() {
+    for (const peerId of Array.from(screenPeers.keys())) {
+      closeScreenPeer(peerId);
+    }
+    screenRemotePlayer.pause();
+    screenRemotePlayer.srcObject = null;
+  }
+
+  async function createScreenOfferForViewer(viewerId) {
+    if (!localScreenStream) return;
+    closeScreenPeer(viewerId);
+
+    const iceServers = await getIceServers();
+    const pc = new RTCPeerConnection({ iceServers });
+    screenPeers.set(viewerId, pc);
+
+    for (const track of localScreenStream.getTracks()) {
+      pc.addTrack(track, localScreenStream);
+    }
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        socket.emit('webrtc-ice-candidate', {
+          targetId: viewerId,
+          channel: 'screen',
+          candidate: event.candidate
+        });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        closeScreenPeer(viewerId);
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    socket.emit('webrtc-offer', {
+      targetId: viewerId,
+      channel: 'screen',
+      sdp: pc.localDescription
+    });
+  }
+
+  async function startDesktopScreenShare() {
+    if (!canControl()) {
+      showToast('Ask the Host for Co-Host control to share your screen.');
+      return;
+    }
+
+    if (!supportsDisplayMedia) {
+      showToast('Screen sharing requires a desktop browser.');
+      return;
+    }
+
+    if (mediaState.screenSharerId && mediaState.screenSharerId !== selfId) {
+      showToast(`${mediaState.screenSharerName} is already sharing their screen.`);
+      return;
+    }
+
+    if (localScreenStream) return;
+
+    // Show concise audio/permissions helper notice right when starting
+    screenshareTipBanner.hidden = false;
+
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: true
+      });
+
+      localScreenStream = stream;
+      showingLocalPreview = false;
+      screenLocalPreview.srcObject = stream;
+      screenLocalPreview.hidden = true;
+      toggleLocalPreviewBtn.textContent = 'Show Muted Preview';
+
+      const [videoTrack] = stream.getVideoTracks();
+      if (videoTrack) {
+        videoTrack.addEventListener('ended', () => {
+          stopLocalScreenShare(true);
+        });
+      }
+
+      socket.emit('screenshare-start', null, async (res) => {
+        if (!res || !res.ok) {
+          stopLocalScreenShare(false);
+          showToast(res?.error || 'Could not start screen sharing.');
+          return;
+        }
+
+        if (res.mediaState) {
+          mediaState = res.mediaState;
+        }
+        updateVoiceAndStageModeUI();
+        renderParticipants();
+
+        const viewerIds = Array.isArray(res.viewerIds) ? res.viewerIds : [];
+        for (const viewerId of viewerIds) {
+          try {
+            await createScreenOfferForViewer(viewerId);
+          } catch {
+            // Continue sending offers to remaining viewers
+          }
+        }
+      });
+    } catch (err) {
+      const cancelled =
+        err && (err.name === 'NotAllowedError' || err.name === 'AbortError');
+      if (!cancelled) {
+        showToast('Unable to capture screen in this browser.');
+      }
+    }
+  }
+
+  function stopLocalScreenShare(notifyServer = false) {
+    const hadStream = Boolean(localScreenStream);
+    const wasRegisteredSharer = mediaState.screenSharerId === selfId;
+
+    if (localScreenStream) {
+      for (const track of localScreenStream.getTracks()) {
+        track.stop();
+      }
+      localScreenStream = null;
+    }
+
+    screenLocalPreview.pause();
+    screenLocalPreview.srcObject = null;
+    screenLocalPreview.hidden = true;
+    showingLocalPreview = false;
+
+    closeAllScreenPeers();
+
+    if (notifyServer && (hadStream || wasRegisteredSharer) && currentRoomCode) {
+      socket.emit('screenshare-stop');
+    }
+  }
+
+  modeScreenBtn.addEventListener('click', () => {
+    if (mediaState.screenSharerId === selfId) return;
+    startDesktopScreenShare();
+  });
+
+  modeVideoBtn.addEventListener('click', () => {
+    if (!isScreenShareActive()) return;
+    if (mediaState.screenSharerId === selfId) {
+      stopLocalScreenShare(true);
+    } else if (currentRole === 'host') {
+      socket.emit('screenshare-stop');
+    }
+  });
+
+  stopScreenshareStageBtn.addEventListener('click', () => {
+    stopLocalScreenShare(true);
+  });
+
+  stopScreenshareToolbarBtn.addEventListener('click', () => {
+    if (mediaState.screenSharerId === selfId) {
+      stopLocalScreenShare(true);
+    } else if (currentRole === 'host') {
+      socket.emit('screenshare-stop');
+    }
+  });
+
+  // ==================== INBOUND WEBRTC SIGNALING HANDLERS ====================
+  socket.on('webrtc-offer', async ({ fromId, channel, sdp } = {}) => {
+    if (!fromId || !sdp) return;
+
+    if (channel === 'voice') {
+      if (!inVoice) return;
+      try {
+        const entry = await createVoicePeerConnection(fromId, false);
+        await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        await flushQueuedIceCandidates('voice', fromId, entry.pc);
+
+        const answer = await entry.pc.createAnswer();
+        await entry.pc.setLocalDescription(answer);
+        socket.emit('webrtc-answer', {
+          targetId: fromId,
+          channel: 'voice',
+          sdp: entry.pc.localDescription
+        });
+      } catch {
+        closeVoicePeer(fromId);
+      }
+      return;
+    }
+
+    if (channel === 'screen') {
+      try {
+        closeAllScreenPeers();
+        const iceServers = await getIceServers();
+        const pc = new RTCPeerConnection({ iceServers });
+        screenPeers.set(fromId, pc);
+
+        pc.onicecandidate = (event) => {
+          if (event.candidate) {
+            socket.emit('webrtc-ice-candidate', {
+              targetId: fromId,
+              channel: 'screen',
+              candidate: event.candidate
+            });
+          }
+        };
+
+        pc.ontrack = (event) => {
+          const [remoteStream] = event.streams;
+          if (!remoteStream) return;
+
+          screenRemotePlayer.srcObject = remoteStream;
+          applyRateAndVolumeToScreenPlayer();
+          const playPromise = screenRemotePlayer.play();
+          if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(() => {
+              autoplayBanner.hidden = false;
+            });
+          }
+        };
+
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        await flushQueuedIceCandidates('screen', fromId, pc);
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        socket.emit('webrtc-answer', {
+          targetId: fromId,
+          channel: 'screen',
+          sdp: pc.localDescription
+        });
+      } catch {
+        closeScreenPeer(fromId);
+      }
+    }
+  });
+
+  socket.on('webrtc-answer', async ({ fromId, channel, sdp } = {}) => {
+    if (!fromId || !sdp) return;
+
+    if (channel === 'voice') {
+      const entry = voicePeers.get(fromId);
+      if (!entry) return;
+      try {
+        await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        await flushQueuedIceCandidates('voice', fromId, entry.pc);
+      } catch {
+        closeVoicePeer(fromId);
+      }
+      return;
+    }
+
+    if (channel === 'screen') {
+      const pc = screenPeers.get(fromId);
+      if (!pc) return;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        await flushQueuedIceCandidates('screen', fromId, pc);
+      } catch {
+        closeScreenPeer(fromId);
+      }
+    }
+  });
+
+  socket.on('webrtc-ice-candidate', async ({ fromId, channel, candidate } = {}) => {
+    if (!fromId || !candidate) return;
+
+    if (channel === 'voice') {
+      const entry = voicePeers.get(fromId);
+      await queueOrAddIceCandidate('voice', fromId, entry?.pc || null, candidate);
+      return;
+    }
+
+    if (channel === 'screen') {
+      const pc = screenPeers.get(fromId);
+      await queueOrAddIceCandidate('screen', fromId, pc || null, candidate);
+    }
+  });
+
+  socket.on('voice-peer-left', ({ peerId } = {}) => {
+    if (peerId) {
+      closeVoicePeer(peerId);
+      renderParticipants();
+    }
+  });
+
+  socket.on('host-muted-you', ({ hostMuted: nextHostMuted } = {}) => {
+    hostMuted = Boolean(nextHostMuted);
+    if (hostMuted) {
+      voiceMuted = true;
+      speakingPeerIds.delete(selfId);
+      if (localVoiceStream) {
+        for (const track of localVoiceStream.getAudioTracks()) {
+          track.enabled = false;
+        }
+      }
+      showToast('Your microphone was muted by the Host.');
+    } else {
+      showToast('The Host allowed you to unmute your microphone.');
+    }
+    updateVoiceAndStageModeUI();
+    renderParticipants();
+  });
+
+  socket.on('screenshare-viewer-joined', async ({ viewerId } = {}) => {
+    if (!viewerId || !localScreenStream || mediaState.screenSharerId !== selfId) return;
+    try {
+      await createScreenOfferForViewer(viewerId);
+    } catch {
+      // Ignore failed viewer connection
+    }
+  });
+
+  socket.on('screenshare-started', ({ sharerId, sharerName } = {}) => {
+    mediaState.screenSharerId = sharerId || null;
+    mediaState.screenSharerName = sharerName || '';
+    updateVoiceAndStageModeUI();
+    renderParticipants();
+  });
+
+  socket.on('screenshare-stopped', () => {
+    // Ensure local stream and screen peer connections are closed cleanly
+    stopLocalScreenShare(false);
+    closeAllScreenPeers();
+    mediaState.screenSharerId = null;
+    mediaState.screenSharerName = '';
+    autoplayBanner.hidden = true;
+
+    updateVoiceAndStageModeUI();
+    renderParticipants();
+    applyServerPlaybackState(syncedState, { forceSeek: true });
+  });
+
+  socket.on('mediaStateUpdate', (nextMediaState) => {
+    if (!nextMediaState) return;
+    const prevSharerId = mediaState.screenSharerId;
+    mediaState = {
+      voiceUsers: Array.isArray(nextMediaState.voiceUsers) ? nextMediaState.voiceUsers : [],
+      screenSharerId: nextMediaState.screenSharerId || null,
+      screenSharerName: nextMediaState.screenSharerName || ''
+    };
+
+    if (prevSharerId && !mediaState.screenSharerId) {
+      stopLocalScreenShare(false);
+      closeAllScreenPeers();
+      applyServerPlaybackState(syncedState, { forceSeek: true });
+    }
+
+    updateVoiceAndStageModeUI();
+    renderParticipants();
+  });
+
   // ==================== LIVE TEXT CHAT ====================
   chatForm.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -690,6 +1774,7 @@
     if (!text || !currentRoomCode) return;
     socket.emit('chatMessage', { text });
     chatInput.value = '';
+    chatInput.focus();
   });
 
   function appendChatMessage(msg) {
@@ -735,7 +1820,6 @@
 
       li.append(meta, body);
 
-      // Update unread counter if chat tab is hidden or sidebar collapsed
       const chatVisible =
         tabChat.getAttribute('aria-selected') === 'true' &&
         !roomWorkspace.classList.contains('sidebar-collapsed');
@@ -750,23 +1834,31 @@
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
   }
 
-  // ==================== VIDEO PLAYERS (YOUTUBE + HTML5) ====================
+  // ==================== SHARED VIDEO PLAYERS (YOUTUBE + HTML5) ====================
+  function pauseSharedVideoForScreenShare() {
+    if (!html5Player.paused) {
+      html5Player.pause();
+    }
+    if (ytPlayer && ytPlayerReady && typeof ytPlayer.pauseVideo === 'function') {
+      ignoreYtEventsUntil = Date.now() + 850;
+      ytPlayer.pauseVideo();
+    }
+  }
+
   function stopAllPlayers() {
     autoplayBanner.hidden = true;
 
-    // Stop HTML5 player
     html5Player.pause();
     html5Player.removeAttribute('src');
     html5Player.load();
     html5Player.hidden = true;
 
-    // Stop YouTube player if active
     if (ytPlayer && ytPlayerReady && typeof ytPlayer.stopVideo === 'function') {
       ignoreYtEventsUntil = Date.now() + 800;
       ytPlayer.stopVideo();
     }
     youtubeWrap.hidden = true;
-    emptyPlayerState.hidden = false;
+    emptyPlayerState.hidden = isScreenShareActive();
 
     updatePlayButtonVisual(false);
     currentTimeLabel.textContent = '0:00';
@@ -785,7 +1877,7 @@
     if (ytPlayer && ytPlayerReady) {
       ignoreYtEventsUntil = Date.now() + 1000;
       const startSeconds = getExpectedTimestamp();
-      if (syncedState.isPlaying) {
+      if (syncedState.isPlaying && !isScreenShareActive()) {
         ytPlayer.loadVideoById({ videoId, startSeconds });
       } else {
         ytPlayer.cueVideoById({ videoId, startSeconds });
@@ -795,7 +1887,6 @@
     }
 
     if (ytPlayer) {
-      // YT.Player is still initializing; onReady will pick up syncedState
       return;
     }
 
@@ -804,7 +1895,7 @@
       height: '100%',
       videoId,
       playerVars: {
-        autoplay: syncedState.isPlaying ? 1 : 0,
+        autoplay: syncedState.isPlaying && !isScreenShareActive() ? 1 : 0,
         controls: 0,
         disablekb: 1,
         rel: 0,
@@ -816,9 +1907,10 @@
         onReady: () => {
           ytPlayerReady = true;
           applyRateAndVolumeToYouTube();
-          // Request fresh server snapshot on ready so mid-video joiners jump accurately
           socket.emit('requestSync', null, (res) => {
             if (res && res.ok && res.state) {
+              if (res.mediaState) mediaState = res.mediaState;
+              updateVoiceAndStageModeUI();
               applyServerPlaybackState(res.state, { forceSeek: true });
             } else {
               syncActivePlayerToState({ forceSeek: true });
@@ -826,9 +1918,8 @@
           });
         },
         onStateChange: (event) => {
-          if (syncedState.videoType !== 'youtube') return;
+          if (syncedState.videoType !== 'youtube' || isScreenShareActive()) return;
 
-          // Natural end of YouTube video
           if (event.data === YT.PlayerState.ENDED) {
             if (canControl() && syncedState.isPlaying) {
               socket.emit('pause', {
@@ -841,7 +1932,6 @@
 
           if (Date.now() < ignoreYtEventsUntil) return;
 
-          // If Host/Co-Host clicked directly inside the YouTube stage to pause/play
           if (canControl()) {
             if (event.data === YT.PlayerState.PAUSED && syncedState.isPlaying) {
               socket.emit('pause', { timestamp: getActivePlayerTime() });
@@ -873,9 +1963,11 @@
     html5Player.volume = Math.max(0, Math.min(1, localVolume / 100));
   }
 
-  /**
-   * Applies authoritative playback state from server to the active player.
-   */
+  function applyRateAndVolumeToScreenPlayer() {
+    screenRemotePlayer.muted = localMuted;
+    screenRemotePlayer.volume = Math.max(0, Math.min(1, localVolume / 100));
+  }
+
   function applyServerPlaybackState(nextState, { forceSeek = false } = {}) {
     if (!nextState) return;
 
@@ -892,6 +1984,11 @@
     updatePlayButtonVisual(syncedState.isPlaying);
     updateRoleAndPermissionsUI();
 
+    if (isScreenShareActive()) {
+      pauseSharedVideoForScreenShare();
+      return;
+    }
+
     if (syncedState.videoType === 'none' || !syncedState.videoUrl) {
       loadedSourceKey = '';
       stopAllPlayers();
@@ -905,7 +2002,6 @@
     emptyPlayerState.hidden = true;
 
     if (syncedState.videoType === 'youtube') {
-      // Switch to YouTube layer
       html5Player.pause();
       html5Player.removeAttribute('src');
       html5Player.hidden = true;
@@ -923,7 +2019,6 @@
     }
 
     if (syncedState.videoType === 'html5') {
-      // Switch to HTML5 <video> layer
       if (ytPlayer && ytPlayerReady && typeof ytPlayer.stopVideo === 'function') {
         ignoreYtEventsUntil = Date.now() + 800;
         ytPlayer.stopVideo();
@@ -941,10 +2036,8 @@
     }
   }
 
-  /**
-   * Aligns the currently active video element with syncedState (play/pause, speed, seek).
-   */
   function syncActivePlayerToState({ forceSeek = false, isDriftCorrection = false } = {}) {
+    if (isScreenShareActive()) return;
     const targetTime = getExpectedTimestamp();
 
     if (syncedState.videoType === 'html5') {
@@ -1003,15 +2096,14 @@
     }
   }
 
-  // HTML5 <video> lifecycle hooks
   html5Player.addEventListener('loadedmetadata', () => {
-    if (syncedState.videoType !== 'html5') return;
+    if (syncedState.videoType !== 'html5' || isScreenShareActive()) return;
     syncActivePlayerToState({ forceSeek: true });
     updateTimelineUI();
   });
 
   html5Player.addEventListener('click', () => {
-    if (!canControl() || syncedState.videoType !== 'html5') return;
+    if (!canControl() || syncedState.videoType !== 'html5' || isScreenShareActive()) return;
     togglePlayPauseCommand();
   });
 
@@ -1026,7 +2118,12 @@
 
   autoplayResumeBtn.addEventListener('click', () => {
     autoplayBanner.hidden = true;
-    syncActivePlayerToState({ forceSeek: true });
+    if (isScreenShareActive()) {
+      applyRateAndVolumeToScreenPlayer();
+      screenRemotePlayer.play().catch(() => {});
+    } else {
+      syncActivePlayerToState({ forceSeek: true });
+    }
   });
 
   function getActivePlayerTime() {
@@ -1068,12 +2165,15 @@
 
   let resyncBadgeTimer = null;
   function flashDriftIndicator() {
+    if (isScreenShareActive()) return;
     syncStatusPill.textContent = 'Resyncing...';
     syncStatusPill.classList.add('resyncing');
     clearTimeout(resyncBadgeTimer);
     resyncBadgeTimer = setTimeout(() => {
-      syncStatusPill.textContent = 'Synced';
-      syncStatusPill.classList.remove('resyncing');
+      if (!isScreenShareActive()) {
+        syncStatusPill.textContent = 'Synced';
+        syncStatusPill.classList.remove('resyncing');
+      }
     }, 950);
   }
 
@@ -1111,7 +2211,7 @@
   });
 
   function togglePlayPauseCommand() {
-    if (!canControl() || syncedState.videoType === 'none') return;
+    if (!canControl() || syncedState.videoType === 'none' || isScreenShareActive()) return;
     const currentPos = getActivePlayerTime();
     if (syncedState.isPlaying) {
       socket.emit('pause', { timestamp: currentPos });
@@ -1123,13 +2223,13 @@
   playPauseBtn.addEventListener('click', togglePlayPauseCommand);
 
   rewindBtn.addEventListener('click', () => {
-    if (!canControl() || syncedState.videoType === 'none') return;
+    if (!canControl() || syncedState.videoType === 'none' || isScreenShareActive()) return;
     const nextPos = Math.max(0, getActivePlayerTime() - 10);
     socket.emit('seek', { timestamp: nextPos });
   });
 
   forwardBtn.addEventListener('click', () => {
-    if (!canControl() || syncedState.videoType === 'none') return;
+    if (!canControl() || syncedState.videoType === 'none' || isScreenShareActive()) return;
     const duration = getActivePlayerDuration();
     const rawNext = getActivePlayerTime() + 10;
     const nextPos = duration > 0 ? Math.min(duration, rawNext) : rawNext;
@@ -1137,7 +2237,7 @@
   });
 
   seekSlider.addEventListener('input', () => {
-    if (!canControl() || syncedState.videoType === 'none') return;
+    if (!canControl() || syncedState.videoType === 'none' || isScreenShareActive()) return;
     isUserSeeking = true;
     const duration = getActivePlayerDuration();
     if (duration > 0) {
@@ -1147,7 +2247,7 @@
   });
 
   seekSlider.addEventListener('change', () => {
-    if (!canControl() || syncedState.videoType === 'none') {
+    if (!canControl() || syncedState.videoType === 'none' || isScreenShareActive()) {
       isUserSeeking = false;
       return;
     }
@@ -1160,7 +2260,7 @@
   });
 
   speedSelect.addEventListener('change', () => {
-    if (!canControl() || syncedState.videoType === 'none') return;
+    if (!canControl() || syncedState.videoType === 'none' || isScreenShareActive()) return;
     const nextRate = Number(speedSelect.value);
     socket.emit('speed', {
       playbackRate: nextRate,
@@ -1173,6 +2273,8 @@
     iconUnmuted.hidden = localMuted || localVolume === 0;
     iconMuted.hidden = !(localMuted || localVolume === 0);
     muteBtn.setAttribute('aria-label', localMuted ? 'Unmute local audio' : 'Mute local audio');
+
+    applyRateAndVolumeToScreenPlayer();
 
     if (syncedState.videoType === 'html5') {
       applyRateAndVolumeToHtml5();
@@ -1204,7 +2306,7 @@
 
   // ==================== TIMELINE UI & >2s DRIFT CORRECTION LOOP ====================
   function updateTimelineUI() {
-    if (syncedState.videoType === 'none') return;
+    if (syncedState.videoType === 'none' || isScreenShareActive()) return;
     const duration = getActivePlayerDuration();
     const current = getActivePlayerTime();
 
@@ -1219,34 +2321,43 @@
     durationLabel.textContent = duration > 0 ? formatTime(duration) : '0:00';
   }
 
-  // Smooth UI progress bar updates every 400ms
   setInterval(updateTimelineUI, 400);
 
-  // Local drift check every 1.5s (> 2 seconds behind/ahead quietly seeks back into sync)
   setInterval(() => {
-    if (!currentRoomCode || syncedState.videoType === 'none' || isUserSeeking) return;
+    if (
+      !currentRoomCode ||
+      syncedState.videoType === 'none' ||
+      isUserSeeking ||
+      isScreenShareActive()
+    ) {
+      return;
+    }
     syncActivePlayerToState({ forceSeek: false, isDriftCorrection: true });
   }, 1500);
 
-  // Resync immediately when returning to a backgrounded tab
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && currentRoomCode) {
       socket.emit('requestSync', null, (res) => {
         if (res && res.ok && res.state) {
+          if (res.mediaState) {
+            mediaState = res.mediaState;
+            updateVoiceAndStageModeUI();
+            renderParticipants();
+          }
           applyServerPlaybackState(res.state, { forceSeek: false });
         }
       });
     }
   });
 
-  // ==================== INBOUND SOCKET EVENTS ====================
+  // ==================== INBOUND PHASE 1 SOCKET EVENTS ====================
   socket.on('stateUpdate', ({ state } = {}) => {
     if (!state) return;
     applyServerPlaybackState(state, { forceSeek: true });
   });
 
   socket.on('driftSync', (state) => {
-    if (!state || isUserSeeking) return;
+    if (!state || isUserSeeking || isScreenShareActive()) return;
     syncedState = {
       videoType: state.videoType || 'none',
       videoUrl: state.videoUrl || '',
@@ -1263,7 +2374,10 @@
     const me = participants.find((p) => p.id === selfId);
     if (me && me.role !== currentRole) {
       currentRole = me.role;
-      updateRoleAndPermissionsUI();
+      if (currentRole === 'viewer' && localScreenStream) {
+        stopLocalScreenShare(false);
+      }
+      updateVoiceAndStageModeUI();
     }
     renderParticipants();
   });
@@ -1271,7 +2385,10 @@
   socket.on('roleUpdated', ({ role } = {}) => {
     if (!role) return;
     currentRole = role;
-    updateRoleAndPermissionsUI();
+    if (currentRole === 'viewer' && localScreenStream) {
+      stopLocalScreenShare(false);
+    }
+    updateVoiceAndStageModeUI();
     renderParticipants();
   });
 
