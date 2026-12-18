@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WatchTogether — Real-Time Co-Watching</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== LANDING VIEW ==================== -->
+    <main id="landing-view" class="landing-view">
+      <div class="landing-card">
+        <div class="brand-header">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="15" rx="3"></rect>
+              <polygon points="10 9 15 11.5 10 14 10 9" fill="currentColor"></polygon>
+            </svg>
+          </div>
+          <div>
+            <h1>WatchTogether</h1>
+            <p class="brand-subtitle">Watch YouTube &amp; HTML5 videos in real-time sync with friends.</p>
+          </div>
+        </div>
+
+        <div id="landing-alert" class="alert-banner" role="alert" hidden></div>
+
+        <div class="field-group">
+          <label for="display-name-input">Your Display Name</label>
+          <input
+            type="text"
+            id="display-name-input"
+            maxlength="24"
+            placeholder="e.g., Alex"
+            autocomplete="nickname"
+            required
+          >
+        </div>
+
+        <div class="landing-actions-grid">
+          <!-- Create Room Box -->
+          <section class="action-box" aria-labelledby="create-heading">
+            <h2 id="create-heading">Start a New Room</h2>
+            <p>Create an instant private room as the Host and invite anyone with a link.</p>
+            <button type="button" id="create-room-btn" class="btn btn-primary btn-full">
+              Create Room
+            </button>
+          </section>
+
+          <!-- Join Room Box -->
+          <section class="action-box" aria-labelledby="join-heading">
+            <h2 id="join-heading">Join Existing Room</h2>
+            <form id="join-room-form" class="join-form">
+              <label for="room-code-input" class="sr-only">6-Character Room Code</label>
+              <input
+                type="text"
+                id="room-code-input"
+                maxlength="6"
+                placeholder="6-CHAR CODE"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button type="submit" id="join-room-btn" class="btn btn-secondary btn-full">
+                Join Room
+              </button>
+            </form>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- ==================== ROOM VIEW ==================== -->
+    <div id="room-view" class="room-view" hidden>
+      <header class="room-header">
+        <div class="header-left">
+          <div class="brand-compact">
+            <span class="brand-icon-sm" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="15" rx="3"></rect>
+                <polygon points="10 9 15 11.5 10 14 10 9" fill="currentColor"></polygon>
+              </svg>
+            </span>
+            <span class="brand-title-text">WatchTogether</span>
+          </div>
+
+          <div class="room-meta-pills">
+            <span class="room-code-pill">
+              Room <code id="active-room-code">------</code>
+            </span>
+            <span id="my-role-badge" class="role-badge role-viewer">Viewer</span>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <!-- Hidden element holding invite link for declarative/accessible copy -->
+          <span id="invite-url-source" class="sr-only"></span>
+
+          <span class="copy-wrap">
+            <button
+              type="button"
+              id="copy-invite-btn"
+              class="btn btn-secondary copy-btn"
+              command="--copy"
+              commandfor="invite-url-source"
+            >
+              <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <svg class="icon-check" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+              <span>Invite Link</span>
+            </button>
+            <span id="copy-invite-tip" class="copy-tip" role="status"></span>
+          </span>
+
+          <button
+            type="button"
+            id="toggle-sidebar-btn"
+            class="btn btn-ghost"
+            aria-expanded="true"
+            aria-label="Toggle chat and participants sidebar"
+          >
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+              <line x1="15" y1="3" x2="15" y2="21"></line>
+            </svg>
+            <span id="toggle-sidebar-label">Hide Panel</span>
+          </button>
+
+          <button type="button" id="leave-room-btn" class="btn btn-danger-outline">
+            Leave
+          </button>
+        </div>
+      </header>
+
+      <div id="room-workspace" class="room-workspace">
+        <!-- Left Column: Video Loader + Stage + Synced Controls -->
+        <section class="player-column" aria-label="Video player and synced controls">
+          <form id="video-loader-form" class="video-loader-bar">
+            <div class="url-input-wrap">
+              <label for="video-url-input" class="sr-only">YouTube URL or direct HTML5 video URL</label>
+              <input
+                type="url"
+                id="video-url-input"
+                placeholder="Paste a YouTube link or direct .mp4 / .webm video URL..."
+                autocomplete="off"
+              >
+            </div>
+            <div class="loader-actions">
+              <button type="submit" id="load-video-btn" class="btn btn-primary">
+                Load Video
+              </button>
+              <button
+                type="button"
+                id="sample-mp4-btn"
+                class="btn btn-ghost btn-sm"
+                title="Load a sample direct MP4 video"
+              >
+                Sample MP4
+              </button>
+            </div>
+          </form>
+
+          <!-- 16:9 Responsive Video Stage -->
+          <div id="video-stage" class="video-stage">
+            <div id="empty-player-state" class="empty-player-state">
+              <div class="empty-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10"></circle>
+                  <polygon points="10 8 16 12 10 16 10 8" fill="currentColor"></polygon>
+                </svg>
+              </div>
+              <h2>Ready to Watch Together</h2>
+              <p id="empty-player-hint">
+                Paste a YouTube URL or a direct <code>.mp4</code> / <code>.webm</code> link above to start synced playback.
+              </p>
+            </div>
+
+            <!-- YouTube IFrame API Target -->
+            <div id="youtube-player-wrap" class="media-layer" hidden>
+              <div id="youtube-player"></div>
+            </div>
+
+            <!-- HTML5 Video Player -->
+            <video
+              id="html5-player"
+              class="media-layer"
+              width="1280"
+              height="720"
+              playsinline
+              preload="metadata"
+              hidden
+            ></video>
+
+            <!-- Click shield for Viewers so direct clicks don't locally desync YouTube iframe -->
+            <div id="viewer-shield" class="viewer-shield" hidden></div>
+
+            <!-- Fallback banner if browser blocks unmuted autoplay -->
+            <div id="autoplay-banner" class="autoplay-banner" hidden>
+              <button type="button" id="autoplay-resume-btn" class="btn btn-primary">
+                Click to Sync Playback
+              </button>
+            </div>
+          </div>
+
+          <!-- Unified Synced Controls Bar -->
+          <div class="controls-card" role="toolbar" aria-label="Playback controls">
+            <div class="timeline-row">
+              <span id="current-time-label" class="time-readout">0:00</span>
+              <label for="seek-slider" class="sr-only">Video timeline position</label>
+              <input
+                type="range"
+                id="seek-slider"
+                class="seek-slider"
+                min="0"
+                max="100"
+                step="0.1"
+                value="0"
+                disabled
+              >
+              <span id="duration-label" class="time-readout">0:00</span>
+            </div>
+
+            <div class="controls-row">
+              <!-- Synced Room Controls (Host & Co-Host) -->
+              <div class="controls-group synced-controls-group">
+                <button
+                  type="button"
+                  id="play-pause-btn"
+                  class="btn btn-primary btn-control"
+                  aria-label="Play video"
+                  disabled
+                >
+                  <svg id="icon-play" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+                    <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                  </svg>
+                  <svg id="icon-pause" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true" hidden>
+                    <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                    <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+                  </svg>
+                  <span id="play-pause-text">Play</span>
+                </button>
+
+                <button
+                  type="button"
+                  id="rewind-btn"
+                  class="btn btn-secondary btn-control"
+                  aria-label="Rewind 10 seconds"
+                  disabled
+                >
+                  -10s
+                </button>
+
+                <button
+                  type="button"
+                  id="forward-btn"
+                  class="btn btn-secondary btn-control"
+                  aria-label="Forward 10 seconds"
+                  disabled
+                >
+                  +10s
+                </button>
+
+                <div class="speed-control-wrap">
+                  <label for="speed-select" class="speed-label">Speed</label>
+                  <select id="speed-select" class="speed-select" disabled>
+                    <option value="0.5">0.5x</option>
+                    <option value="1" selected>1x</option>
+                    <option value="1.25">1.25x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="2">2x</option>
+                  </select>
+                </div>
+
+                <span id="viewer-lock-hint" class="viewer-lock-hint" hidden>
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="11" width="18" height="11" rx="2"></rect>
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                  </svg>
+                  Ask the host for control
+                </span>
+              </div>
+
+              <!-- Local Viewer Controls (Always enabled for everyone) -->
+              <div class="controls-group local-controls-group">
+                <span id="sync-status-pill" class="sync-pill">Synced</span>
+
+                <div class="volume-wrap">
+                  <button
+                    type="button"
+                    id="mute-btn"
+                    class="btn btn-ghost btn-icon"
+                    aria-label="Mute local audio"
+                  >
+                    <svg id="icon-unmuted" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                      <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                      <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+                    </svg>
+                    <svg id="icon-muted" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                      <line x1="23" y1="9" x2="17" y2="15"></line>
+                      <line x1="17" y1="9" x2="23" y2="15"></line>
+                    </svg>
+                  </button>
+                  <label for="volume-slider" class="sr-only">Local volume</label>
+                  <input
+                    type="range"
+                    id="volume-slider"
+                    class="volume-slider"
+                    min="0"
+                    max="100"
+                    value="100"
+                  >
+                </div>
+
+                <button
+                  type="button"
+                  id="fullscreen-btn"
+                  class="btn btn-ghost btn-icon"
+                  aria-label="Toggle fullscreen"
+                >
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="15 3 21 3 21 9"></polyline>
+                    <polyline points="9 21 3 21 3 15"></polyline>
+                    <line x1="21" y1="3" x2="14" y2="10"></line>
+                    <line x1="3" y1="21" x2="10" y2="14"></line>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Column: Collapsible Tabbed Sidebar (Chat / Participants) -->
+        <aside id="room-sidebar" class="room-sidebar" aria-label="Chat and participants">
+          <div
+            class="sidebar-tablist"
+            role="tablist"
+            focusgroup="tablist nomemory"
+            aria-label="Room sidebar tabs"
+          >
+            <button
+              type="button"
+              role="tab"
+              id="tab-chat"
+              class="sidebar-tab"
+              aria-selected="true"
+              focusgroupstart
+            >
+              <span>Chat</span>
+              <span id="chat-unread-badge" class="tab-badge" hidden>0</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-participants"
+              class="sidebar-tab"
+              aria-selected="false"
+            >
+              <span>Participants</span>
+              <span id="participants-count-badge" class="tab-count">1</span>
+            </button>
+          </div>
+
+          <div class="sidebar-panels">
+            <!-- Chat Panel -->
+            <div id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
+              <div class="panel-inner chat-panel-inner">
+                <ul id="chat-messages" class="chat-messages" aria-label="Chat messages"></ul>
+                <form id="chat-form" class="chat-form">
+                  <label for="chat-input" class="sr-only">Type a chat message</label>
+                  <input
+                    type="text"
+                    id="chat-input"
+                    maxlength="500"
+                    placeholder="Send a message..."
+                    autocomplete="off"
+                  >
+                  <button type="submit" class="btn btn-primary">Send</button>
+                </form>
+              </div>
+            </div>
+
+            <!-- Participants Panel (hidden="until-found" per modern-web-guidance tabs pattern) -->
+            <div
+              id="panel-participants"
+              role="tabpanel"
+              aria-labelledby="tab-participants"
+              hidden="until-found"
+            >
+              <div class="panel-inner participants-panel-inner">
+                <p id="host-controls-hint" class="panel-hint" hidden>
+                  You are the Host. Toggle <strong>Can Control</strong> to make any viewer a Co-Host.
+                </p>
+                <ul id="participants-list" class="participants-list" aria-label="Participants in room"></ul>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- Subtle Legal / Sharing Footer -->
+    <footer class="app-footer">
+      <p>Private co-watching room — please only share content you have the right to view and share.</p>
+    </footer>
+  </div>
+
+  <!-- Accessible Live Announcer & Toast Notification Region -->
+  <p class="sr-only">Screen reader notifications</p>
+  <div id="sr-announcer" class="sr-only" aria-live="polite"></div>
+  <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="https://www.youtube.com/iframe_api" async></script>
+  <script src="/app.js"></script>
+</body>
+</html>

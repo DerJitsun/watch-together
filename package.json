@@ -1,0 +1,13 @@
+{
+  "name": "watch-together",
+  "version": "1.0.0",
+  "description": "Phase 1 co-watching web app built with Express, Socket.io, and vanilla HTML/CSS/JS",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  }
+}
