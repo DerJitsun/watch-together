@@ -122,9 +122,11 @@ declare
   clean_name text;
 begin
   clean_name := coalesce(
-    nullif(btrim(left(coalesce(new.raw_user_meta_data ->> 'display_name', ''), 24)), ''),
-    nullif(btrim(left(split_part(coalesce(new.email, ''), '@', 1), 24)), ''),
-    'Member'
+    nullif(btrim(left(btrim(coalesce(new.raw_user_meta_data ->> 'display_name', '')), 24)), ''),
+    nullif(btrim(left(btrim(coalesce(new.raw_user_meta_data ->> 'full_name', '')), 24)), ''),
+    nullif(btrim(left(btrim(coalesce(new.raw_user_meta_data ->> 'name', '')), 24)), ''),
+    nullif(btrim(left(btrim(split_part(coalesce(new.email, ''), '@', 1)), 24)), ''),
+    'Host'
   );
 
   insert into public.profiles (id, display_name, role, plan, is_banned)

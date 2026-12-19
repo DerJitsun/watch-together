@@ -1,4 +1,4 @@
-/* global io, YT */
+/* global io, YT, supabase */
 
 (() => {
   const SAMPLE_MP4_URL = 'https://media.w3.org/2010/05/sintel/trailer.mp4';
@@ -6,12 +6,16 @@
   const DEFAULT_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
   const SPEAKING_THRESHOLD = 16;
   const AUTH_STORAGE_KEY = 'watchtogether_auth_session';
+  const ANDROID_SCREENSHARE_MSG =
+    "Screen sharing isn't supported in this Android browser — you can still watch desktop screen shares, paste a YouTube/MP4 link, or grant a desktop friend Can Control to share.";
 
   // Read any persisted Supabase session before opening the initial Socket.io connection
   let authSession = readStoredSession();
   let authProfile = null;
   let savedRooms = [];
   let reopenReportAfterAuth = false;
+  let supabaseBrowser = null;
+  let publicConfig = { configured: false, supabaseUrl: '', supabasePublishableKey: '' };
 
   // Same-origin Socket.io connection (passes accessToken when signed in; works for guests when omitted)
   const socket = io({
@@ -59,6 +63,8 @@
   const authDialog = document.getElementById('auth-dialog');
   const authDialogTitle = document.getElementById('auth-dialog-title');
   const closeAuthDialogBtn = document.getElementById('close-auth-dialog-btn');
+  const googleSigninBtn = document.getElementById('google-signin-btn');
+  const emailAuthDetails = document.getElementById('email-auth-details');
   const switchLoginTabBtn = document.getElementById('switch-login-tab-btn');
   const switchSignupTabBtn = document.getElementById('switch-signup-tab-btn');
   const authDialogAlert = document.getElementById('auth-dialog-alert');
@@ -132,8 +138,22 @@
   const youtubeWrap = document.getElementById('youtube-player-wrap');
   const html5Player = document.getElementById('html5-player');
   const viewerShield = document.getElementById('viewer-shield');
+  const screenAutoplayBanner = document.getElementById('screen-autoplay-banner');
+  const screenAutoplayResumeBtn = document.getElementById('screen-autoplay-resume-btn');
   const autoplayBanner = document.getElementById('autoplay-banner');
   const autoplayResumeBtn = document.getElementById('autoplay-resume-btn');
+
+  // Floating Fullscreen Bar Elements
+  const stageFsBar = document.getElementById('stage-fs-bar');
+  const fsPlayPauseBtn = document.getElementById('fs-play-pause-btn');
+  const fsIconPlay = document.getElementById('fs-icon-play');
+  const fsIconPause = document.getElementById('fs-icon-pause');
+  const fsPlayPauseText = document.getElementById('fs-play-pause-text');
+  const fsMuteBtn = document.getElementById('fs-mute-btn');
+  const fsIconUnmuted = document.getElementById('fs-icon-unmuted');
+  const fsIconMuted = document.getElementById('fs-icon-muted');
+  const fsMuteText = document.getElementById('fs-mute-text');
+  const fsExitBtn = document.getElementById('fs-exit-btn');
 
   const screenStageLayer = document.getElementById('screen-stage-layer');
   const screenSharerBadge = document.getElementById('screen-sharer-badge');
@@ -168,6 +188,7 @@
   // Voice bar & info modal dialog elements
   const voiceCountPill = document.getElementById('voice-count-pill');
   const selfHostMutedBadge = document.getElementById('self-host-muted-badge');
+  const voiceEnableAudioBtn = document.getElementById('voice-enable-audio-btn');
   const voiceMuteBtn = document.getElementById('voice-mute-btn');
   const voiceJoinLeaveBtn = document.getElementById('voice-join-leave-btn');
   const meshBandwidthNote = document.getElementById('mesh-bandwidth-note');
@@ -213,6 +234,12 @@
   let localMuted = false;
   let localVolume = 100;
 
+  // Fullscreen & pseudo-fullscreen state
+  let isPseudoFullscreen = false;
+  let savedScrollY = 0;
+  let fullscreenGuardUntil = 0;
+  let fsIdleTimer = null;
+
   // YouTube IFrame API state
   let ytApiReady = Boolean(window.YT && window.YT.Player);
   let ytPlayer = null;
@@ -221,9 +248,13 @@
   let ignoreYtEventsUntil = 0;
 
   // Phase 2 WebRTC & Media state
-  const supportsDisplayMedia = Boolean(
-    navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function'
-  );
+  const isAndroidDevice = /Android/i.test(navigator.userAgent || '');
+  const supportsDisplayMedia =
+    !isAndroidDevice &&
+    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
+  const screenshareUnsupportedMsg = isAndroidDevice
+    ? ANDROID_SCREENSHARE_MSG
+    : 'Screen sharing requires a desktop browser';
   const voicePeers = new Map();
   const screenPeers = new Map();
   const pendingIceCandidates = new Map();
@@ -298,20 +329,52 @@
 
   const initialParams = new URLSearchParams(window.location.search);
   const invitedRoomCode = initialParams.get('room');
-  if (invitedRoomCode) {
-    roomCodeInput.value = invitedRoomCode.trim().toUpperCase().slice(0, 6);
+  const oauthErrorParam =
+    initialParams.get('error_description') || initialParams.get('error') || '';
+  if (oauthErrorParam) {
     showBannerNotice(
       landingAlert,
-      `Invited to room ${roomCodeInput.value}. Enter a display name and click Join Room (no login needed).`,
-      false
+      `Sign-in was not completed: ${oauthErrorParam}`,
+      true
     );
+    cleanOAuthUrlParams();
+  }
+  if (invitedRoomCode) {
+    roomCodeInput.value = invitedRoomCode.trim().toUpperCase().slice(0, 6);
+    if (!oauthErrorParam) {
+      showBannerNotice(
+        landingAlert,
+        `Invited to room ${roomCodeInput.value}. Enter a display name and click Join Room (no login needed).`,
+        false
+      );
+    }
     displayNameInput.focus();
   }
 
   if (!supportsDisplayMedia) {
     modeScreenBtn.disabled = true;
-    modeScreenBtn.title = 'Screen sharing requires a desktop browser';
+    modeScreenBtn.title = screenshareUnsupportedMsg;
+    screenshareUnsupportedNote.textContent = screenshareUnsupportedMsg;
     screenshareUnsupportedNote.hidden = false;
+  }
+
+  function cleanOAuthUrlParams() {
+    try {
+      const cleaned = new URL(window.location.href);
+      const roomKeep = cleaned.searchParams.get('room');
+      for (const key of ['code', 'state', 'error', 'error_code', 'error_description']) {
+        cleaned.searchParams.delete(key);
+      }
+      if (cleaned.hash && /access_token|error=|refresh_token/i.test(cleaned.hash)) {
+        cleaned.hash = '';
+      }
+      if (roomKeep) {
+        cleaned.searchParams.set('room', roomKeep);
+      }
+      window.history.replaceState({}, '', cleaned.pathname + cleaned.search + cleaned.hash);
+    } catch {
+      // Ignore history API errors
+    }
   }
 
   if (!('commandForElement' in HTMLButtonElement.prototype) && openInfoDialogBtn && roomInfoDialog) {
@@ -511,12 +574,51 @@
     renderSavedRoomsList();
   }
 
-  function openAuthDialog(mode = 'login', noticeMessage = '', isError = false) {
+  function openAuthDialog(mode = 'login', noticeMessage = '', isError = false, expandEmail = false) {
     switchAuthTab(mode);
+    if (emailAuthDetails && expandEmail) {
+      emailAuthDetails.open = true;
+    }
     showBannerNotice(authDialogAlert, noticeMessage, isError);
     if (!authDialog.open) {
       authDialog.showModal();
     }
+  }
+
+  if (googleSigninBtn) {
+    googleSigninBtn.addEventListener('click', async () => {
+      showBannerNotice(authDialogAlert, '');
+      if (!supabaseBrowser) {
+        showBannerNotice(
+          authDialogAlert,
+          publicConfig.configured
+            ? 'Google Sign-In failed to initialize. Refresh the page and try again.'
+            : 'Account features are not configured yet. Guests can still join existing rooms by code.',
+          true
+        );
+        return;
+      }
+
+      googleSigninBtn.disabled = true;
+      try {
+        const redirectTo = window.location.origin + window.location.pathname + window.location.search;
+        const { error } = await supabaseBrowser.auth.signInWithOAuth({
+          provider: 'google',
+          options: { redirectTo }
+        });
+        if (error) {
+          showBannerNotice(
+            authDialogAlert,
+            error.message || 'Could not start Google Sign-In.',
+            true
+          );
+          googleSigninBtn.disabled = false;
+        }
+      } catch {
+        showBannerNotice(authDialogAlert, 'Unable to start Google Sign-In.', true);
+        googleSigninBtn.disabled = false;
+      }
+    });
   }
 
   function switchAuthTab(mode) {
@@ -621,14 +723,105 @@
     return { res, data, status: res.status };
   }
 
-  async function restoreSessionOnLoad() {
+  async function initBrowserSupabaseAndSession() {
     updateAuthUI();
-    if (!authSession?.access_token) return;
+
+    try {
+      const cfgRes = await fetch('/api/public-config', { cache: 'no-store' });
+      if (cfgRes.ok) {
+        publicConfig = await cfgRes.json();
+      }
+    } catch {
+      publicConfig = { configured: false, supabaseUrl: '', supabasePublishableKey: '' };
+    }
+
+    if (
+      publicConfig.configured &&
+      publicConfig.supabaseUrl &&
+      publicConfig.supabasePublishableKey &&
+      window.supabase &&
+      typeof window.supabase.createClient === 'function'
+    ) {
+      supabaseBrowser = window.supabase.createClient(
+        publicConfig.supabaseUrl,
+        publicConfig.supabasePublishableKey,
+        {
+          auth: {
+            flowType: 'pkce',
+            detectSessionInUrl: true,
+            persistSession: true,
+            autoRefreshToken: true
+          }
+        }
+      );
+
+      // Register listener BEFORE getSession() so returning PKCE ?code= exchanges do not race
+      supabaseBrowser.auth.onAuthStateChange(async (event, nextSession) => {
+        if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'INITIAL_SESSION') {
+          if (nextSession?.access_token) {
+            const hadDifferentToken = authSession?.access_token !== nextSession.access_token;
+            writeStoredSession({
+              access_token: nextSession.access_token,
+              refresh_token: nextSession.refresh_token,
+              expires_at: nextSession.expires_at,
+              expires_in: nextSession.expires_in
+            });
+
+            if (hadDifferentToken || !authProfile) {
+              await verifyAndApplyActiveSession();
+            }
+
+            if (event === 'SIGNED_IN') {
+              cleanOAuthUrlParams();
+              if (authDialog.open) {
+                authDialog.close();
+              }
+              if (reopenReportAfterAuth && currentRoomCode) {
+                reopenReportAfterAuth = false;
+                openReportModal();
+              }
+            }
+          }
+        } else if (event === 'SIGNED_OUT') {
+          writeStoredSession(null);
+          authProfile = null;
+          savedRooms = [];
+          syncSocketAuth(!currentRoomCode);
+          updateAuthUI();
+        }
+      });
+
+      try {
+        const { data, error } = await supabaseBrowser.auth.getSession();
+        if (error) {
+          cleanOAuthUrlParams();
+          showBannerNotice(landingAlert, `Sign-in failed: ${error.message}`, true);
+        } else if (data?.session?.access_token) {
+          writeStoredSession({
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+            expires_at: data.session.expires_at,
+            expires_in: data.session.expires_in
+          });
+          cleanOAuthUrlParams();
+        }
+      } catch {
+        // Ignore transient session read errors
+      }
+    }
+
+    await verifyAndApplyActiveSession();
+  }
+
+  async function verifyAndApplyActiveSession() {
+    if (!authSession?.access_token) {
+      updateAuthUI();
+      return;
+    }
 
     try {
       const { status, data } = await authorizedFetch('/api/auth/me');
       if (status === 503) {
-        // Server does not have Supabase env vars configured yet; stay cleanly in guest mode
         authProfile = null;
         updateAuthUI();
         return;
@@ -637,7 +830,7 @@
       if (status !== 200 || !data?.profile) {
         writeStoredSession(null);
         authProfile = null;
-        syncSocketAuth(true);
+        syncSocketAuth(!currentRoomCode);
         updateAuthUI();
         return;
       }
@@ -645,7 +838,7 @@
       if (data.isGloballyBanned || data.profile.is_banned) {
         writeStoredSession(null);
         authProfile = null;
-        syncSocketAuth(true);
+        syncSocketAuth(!currentRoomCode);
         updateAuthUI();
         showBannerNotice(landingAlert, 'Your account has been suspended.', true);
         return;
@@ -774,6 +967,13 @@
 
   logoutBtn.addEventListener('click', async () => {
     const token = authSession?.access_token || '';
+    if (supabaseBrowser) {
+      try {
+        await supabaseBrowser.auth.signOut({ scope: 'local' });
+      } catch {
+        // Continue clearing local state
+      }
+    }
     writeStoredSession(null);
     authProfile = null;
     savedRooms = [];
@@ -1135,7 +1335,7 @@
   }
 
   function showToast(message) {
-    if (!message || roomView.hidden) return;
+    if (!message) return;
 
     announceForScreenReader(message);
 
@@ -1328,6 +1528,9 @@
   }
 
   function resetToLanding(alertMessage = '') {
+    if (isStageFullscreen()) {
+      exitStageFullscreen();
+    }
     cleanupLocalVoice(false);
     stopLocalScreenShare(false);
     closeAllScreenPeers();
@@ -1475,14 +1678,22 @@
     resetToLanding('');
   });
 
-  toggleSidebarBtn.addEventListener('click', () => {
-    const collapsed = roomWorkspace.classList.toggle('sidebar-collapsed');
+  function syncSidebarToggleUI() {
+    const collapsed = roomWorkspace.classList.contains('sidebar-collapsed');
     toggleSidebarBtn.setAttribute('aria-expanded', String(!collapsed));
     toggleSidebarLabel.textContent = collapsed ? 'Show Panel' : 'Hide Panel';
-    if (!collapsed && tabChat.getAttribute('aria-selected') === 'true') {
+  }
+
+  toggleSidebarBtn.addEventListener('click', () => {
+    roomWorkspace.classList.toggle('sidebar-collapsed');
+    syncSidebarToggleUI();
+    if (!roomWorkspace.classList.contains('sidebar-collapsed') && tabChat.getAttribute('aria-selected') === 'true') {
       clearUnreadChat();
     }
   });
+
+  window.addEventListener('resize', syncSidebarToggleUI);
+  window.addEventListener('orientationchange', syncSidebarToggleUI);
 
   // ==================== ACCESSIBLE TABS ====================
   const sidebarTabs = [tabChat, tabParticipants];
@@ -1545,8 +1756,11 @@
     modeVideoBtn.disabled = !allowed && screenActive;
     if (!supportsDisplayMedia) {
       modeScreenBtn.disabled = true;
-      modeScreenBtn.title = 'Screen sharing requires a desktop browser';
+      modeScreenBtn.title = screenshareUnsupportedMsg;
+      screenshareUnsupportedNote.textContent = screenshareUnsupportedMsg;
+      screenshareUnsupportedNote.hidden = false;
     } else {
+      screenshareUnsupportedNote.hidden = true;
       const otherIsSharing = screenActive && mediaState.screenSharerId !== selfId;
       modeScreenBtn.disabled = !allowed || otherIsSharing;
       modeScreenBtn.title = !allowed
@@ -1583,6 +1797,8 @@
     emptyPlayerHint.textContent = allowed
       ? 'Paste a YouTube URL or a direct .mp4 / .webm link above, or click Share Screen on desktop.'
       : 'Waiting for the Host or a Co-Host to load a video or share their screen...';
+
+    updatePlayButtonVisual(syncedState.isPlaying);
   }
 
   function updateVoiceAndStageModeUI() {
@@ -1948,7 +2164,14 @@
       }
 
       audioEl.srcObject = remoteStream;
-      audioEl.play().catch(() => {});
+      const voicePlayPromise = audioEl.play();
+      if (voicePlayPromise && typeof voicePlayPromise.catch === 'function') {
+        voicePlayPromise.catch(() => {
+          if (voiceEnableAudioBtn) {
+            voiceEnableAudioBtn.hidden = false;
+          }
+        });
+      }
 
       if (!peerEntry.analyser) {
         const nodes = createStreamAnalyser(remoteStream);
@@ -2035,6 +2258,10 @@
       localVoiceStream = null;
     }
 
+    if (voiceEnableAudioBtn) {
+      voiceEnableAudioBtn.hidden = true;
+    }
+
     const wasInVoice = inVoice;
     inVoice = false;
     voiceMuted = false;
@@ -2058,6 +2285,8 @@
     }
 
     voiceJoinLeaveBtn.disabled = true;
+    // Resume AudioContext synchronously inside the user tap gesture (required on iOS/mobile Safari)
+    ensureAudioContext();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
@@ -2117,6 +2346,20 @@
           : 'Could not access a microphone on this device.'
       );
     }
+  }
+
+  if (voiceEnableAudioBtn) {
+    voiceEnableAudioBtn.addEventListener('click', () => {
+      ensureAudioContext();
+      voiceEnableAudioBtn.hidden = true;
+      for (const entry of voicePeers.values()) {
+        if (entry.audioEl && entry.audioEl.paused) {
+          entry.audioEl.play().catch(() => {
+            voiceEnableAudioBtn.hidden = false;
+          });
+        }
+      }
+    });
   }
 
   voiceJoinLeaveBtn.addEventListener('click', () => {
@@ -2186,6 +2429,9 @@
     }
     screenRemotePlayer.pause();
     screenRemotePlayer.srcObject = null;
+    if (screenAutoplayBanner) {
+      screenAutoplayBanner.hidden = true;
+    }
   }
 
   async function createScreenOfferForViewer(viewerId) {
@@ -2232,7 +2478,7 @@
     }
 
     if (!supportsDisplayMedia) {
-      showToast('Screen sharing requires a desktop browser.');
+      showToast(screenshareUnsupportedMsg);
       return;
     }
 
@@ -2246,10 +2492,23 @@
     screenshareTipBanner.hidden = false;
 
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: true
-      });
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true
+        });
+      } catch (audioErr) {
+        // On some browsers/tablets, requesting audio fails even when video-only screen share works
+        if (
+          audioErr &&
+          (audioErr.name === 'NotAllowedError' || audioErr.name === 'AbortError')
+        ) {
+          throw audioErr;
+        }
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        showToast('Screen sharing started in video-only mode (audio capture unavailable).');
+      }
 
       localScreenStream = stream;
       showingLocalPreview = false;
@@ -2287,10 +2546,15 @@
         }
       });
     } catch (err) {
-      const cancelled =
-        err && (err.name === 'NotAllowedError' || err.name === 'AbortError');
-      if (!cancelled) {
+      stopLocalScreenShare(false);
+      const errName = err?.name || '';
+      const cancelled = errName === 'NotAllowedError' || errName === 'AbortError';
+      if (errName === 'NotSupportedError' || errName === 'TypeError') {
+        showToast('Screen sharing is not supported in this browser.');
+      } else if (!cancelled) {
         showToast('Unable to capture screen in this browser.');
+      } else {
+        showToast('Screen share canceled.');
       }
     }
   }
@@ -2394,7 +2658,11 @@
           const playPromise = screenRemotePlayer.play();
           if (playPromise && typeof playPromise.catch === 'function') {
             playPromise.catch(() => {
-              autoplayBanner.hidden = false;
+              if (screenAutoplayBanner) {
+                screenAutoplayBanner.hidden = false;
+              } else {
+                autoplayBanner.hidden = false;
+              }
             });
           }
         };
@@ -2663,11 +2931,17 @@
         rel: 0,
         modestbranding: 1,
         playsinline: 1,
+        fs: 1,
         origin: window.location.origin
       },
       events: {
         onReady: () => {
           ytPlayerReady = true;
+          const ytIframe = youtubeWrap.querySelector('iframe');
+          if (ytIframe) {
+            ytIframe.setAttribute('allowfullscreen', '');
+            ytIframe.setAttribute('allow', 'autoplay; fullscreen; encrypted-media; picture-in-picture');
+          }
           applyRateAndVolumeToYouTube();
           socket.emit('requestSync', null, (res) => {
             if (res && res.ok && res.state) {
@@ -2696,6 +2970,10 @@
 
           if (canControl()) {
             if (event.data === YT.PlayerState.PAUSED && syncedState.isPlaying) {
+              // Ignore transient pauses caused by entering/exiting fullscreen or backgrounding the tab
+              if (Date.now() < fullscreenGuardUntil || document.hidden) {
+                return;
+              }
               socket.emit('pause', { timestamp: getActivePlayerTime() });
             } else if (event.data === YT.PlayerState.PLAYING && !syncedState.isPlaying) {
               socket.emit('play', { timestamp: getActivePlayerTime() });
@@ -2719,15 +2997,23 @@
     }
   }
 
+  function setMediaVolumeSafely(mediaEl, fraction) {
+    try {
+      mediaEl.volume = Math.max(0, Math.min(1, fraction));
+    } catch {
+      // iOS Safari treats HTMLMediaElement.volume as read-only; mute still works
+    }
+  }
+
   function applyRateAndVolumeToHtml5() {
     html5Player.playbackRate = syncedState.playbackRate;
     html5Player.muted = localMuted;
-    html5Player.volume = Math.max(0, Math.min(1, localVolume / 100));
+    setMediaVolumeSafely(html5Player, localVolume / 100);
   }
 
   function applyRateAndVolumeToScreenPlayer() {
     screenRemotePlayer.muted = localMuted;
-    screenRemotePlayer.volume = Math.max(0, Math.min(1, localVolume / 100));
+    setMediaVolumeSafely(screenRemotePlayer, localVolume / 100);
   }
 
   function applyServerPlaybackState(nextState, { forceSeek = false } = {}) {
@@ -2878,6 +3164,18 @@
     }
   });
 
+  if (screenAutoplayResumeBtn) {
+    screenAutoplayResumeBtn.addEventListener('click', () => {
+      screenAutoplayBanner.hidden = true;
+      localMuted = false;
+      applyLocalAudioSettings();
+      screenRemotePlayer.play().catch(() => {
+        screenRemotePlayer.muted = true;
+        screenRemotePlayer.play().catch(() => {});
+      });
+    });
+  }
+
   autoplayResumeBtn.addEventListener('click', () => {
     autoplayBanner.hidden = true;
     if (isScreenShareActive()) {
@@ -2919,10 +3217,20 @@
   }
 
   function updatePlayButtonVisual(isPlaying) {
-    iconPlay.hidden = isPlaying;
-    iconPause.hidden = !isPlaying;
-    playPauseText.textContent = isPlaying ? 'Pause' : 'Play';
-    playPauseBtn.setAttribute('aria-label', isPlaying ? 'Pause video' : 'Play video');
+    const playing = Boolean(isPlaying);
+    iconPlay.hidden = playing;
+    iconPause.hidden = !playing;
+    playPauseText.textContent = playing ? 'Pause' : 'Play';
+    playPauseBtn.setAttribute('aria-label', playing ? 'Pause video' : 'Play video');
+
+    if (fsPlayPauseBtn && fsIconPlay && fsIconPause && fsPlayPauseText) {
+      fsIconPlay.hidden = playing;
+      fsIconPause.hidden = !playing;
+      fsPlayPauseText.textContent = playing ? 'Pause' : 'Play';
+      fsPlayPauseBtn.setAttribute('aria-label', playing ? 'Pause video' : 'Play video');
+      const showFsPlay = canControl() && syncedState.videoType !== 'none' && !isScreenShareActive();
+      fsPlayPauseBtn.hidden = !showFsPlay;
+    }
   }
 
   let resyncBadgeTimer = null;
@@ -3032,9 +3340,17 @@
 
   // ==================== LOCAL AUDIO & FULLSCREEN CONTROLS ====================
   function applyLocalAudioSettings() {
-    iconUnmuted.hidden = localMuted || localVolume === 0;
-    iconMuted.hidden = !(localMuted || localVolume === 0);
+    const mutedDisplay = localMuted || localVolume === 0;
+    iconUnmuted.hidden = mutedDisplay;
+    iconMuted.hidden = !mutedDisplay;
     muteBtn.setAttribute('aria-label', localMuted ? 'Unmute local audio' : 'Mute local audio');
+
+    if (fsIconUnmuted && fsIconMuted && fsMuteText && fsMuteBtn) {
+      fsIconUnmuted.hidden = mutedDisplay;
+      fsIconMuted.hidden = !mutedDisplay;
+      fsMuteText.textContent = localMuted ? 'Unmute' : 'Mute';
+      fsMuteBtn.setAttribute('aria-label', localMuted ? 'Unmute local audio' : 'Mute local audio');
+    }
 
     applyRateAndVolumeToScreenPlayer();
 
@@ -3050,6 +3366,25 @@
     applyLocalAudioSettings();
   });
 
+  if (fsMuteBtn) {
+    fsMuteBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      localMuted = !localMuted;
+      applyLocalAudioSettings();
+      bumpFsBarActivity();
+    });
+  }
+
+  if (fsPlayPauseBtn) {
+    fsPlayPauseBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePlayPauseCommand();
+      bumpFsBarActivity();
+    });
+  }
+
   volumeSlider.addEventListener('input', () => {
     localVolume = Number(volumeSlider.value);
     if (localVolume > 0 && localMuted) {
@@ -3058,12 +3393,207 @@
     applyLocalAudioSettings();
   });
 
-  fullscreenBtn.addEventListener('click', () => {
-    if (!document.fullscreenElement) {
-      videoStage.requestFullscreen?.();
+  // ==================== DUAL-LAYER FULLSCREEN (NATIVE + CSS FALLBACK) ====================
+  function getNativeFullscreenEl() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  function isStageFullscreen() {
+    return Boolean(getNativeFullscreenEl() === videoStage || isPseudoFullscreen);
+  }
+
+  function bumpFsBarActivity() {
+    if (!isStageFullscreen()) return;
+    videoStage.classList.remove('is-fs-idle');
+    clearTimeout(fsIdleTimer);
+    fsIdleTimer = setTimeout(() => {
+      if (isStageFullscreen()) {
+        videoStage.classList.add('is-fs-idle');
+      }
+    }, 3000);
+  }
+
+  function syncFullscreenUI() {
+    const active = isStageFullscreen();
+    document.body.classList.toggle('wt-fullscreen-active', active);
+    document.body.classList.toggle('wt-pseudo-fullscreen', isPseudoFullscreen);
+    videoStage.classList.toggle('is-pseudo-fullscreen', isPseudoFullscreen);
+    fullscreenBtn.setAttribute('aria-label', active ? 'Exit fullscreen' : 'Toggle fullscreen');
+    fullscreenBtn.setAttribute('aria-pressed', String(active));
+
+    if (active) {
+      updatePlayButtonVisual(syncedState.isPlaying);
+      bumpFsBarActivity();
     } else {
-      document.exitFullscreen?.();
+      clearTimeout(fsIdleTimer);
+      videoStage.classList.remove('is-fs-idle');
+      if (window.screen?.orientation?.unlock) {
+        try {
+          window.screen.orientation.unlock();
+        } catch {
+          // Ignore unlock errors
+        }
+      }
     }
+  }
+
+  function enterPseudoFullscreen() {
+    if (isPseudoFullscreen) return;
+    savedScrollY = window.scrollY || 0;
+    isPseudoFullscreen = true;
+    syncFullscreenUI();
+  }
+
+  function exitPseudoFullscreen() {
+    if (!isPseudoFullscreen) return;
+    isPseudoFullscreen = false;
+    syncFullscreenUI();
+    window.scrollTo(0, savedScrollY);
+  }
+
+  function enterStageFullscreen() {
+    fullscreenGuardUntil = Date.now() + 650;
+    ignoreYtEventsUntil = Math.max(ignoreYtEventsUntil, fullscreenGuardUntil);
+
+    const requestFn = videoStage.requestFullscreen || videoStage.webkitRequestFullscreen;
+    const nativeAllowed = Boolean(
+      (document.fullscreenEnabled || document.webkitFullscreenEnabled) &&
+        typeof requestFn === 'function'
+    );
+
+    if (nativeAllowed) {
+      try {
+        const result = requestFn.call(videoStage);
+        if (result && typeof result.then === 'function') {
+          result
+            .then(() => {
+              if (window.screen?.orientation?.lock) {
+                window.screen.orientation.lock('landscape').catch(() => {});
+              }
+              syncFullscreenUI();
+            })
+            .catch(() => {
+              enterPseudoFullscreen();
+            });
+          return;
+        }
+        syncFullscreenUI();
+        return;
+      } catch {
+        enterPseudoFullscreen();
+        return;
+      }
+    }
+
+    enterPseudoFullscreen();
+  }
+
+  function exitStageFullscreen() {
+    fullscreenGuardUntil = Date.now() + 650;
+    ignoreYtEventsUntil = Math.max(ignoreYtEventsUntil, fullscreenGuardUntil);
+
+    const nativeEl = getNativeFullscreenEl();
+    if (nativeEl) {
+      const exitFn = document.exitFullscreen || document.webkitExitFullscreen;
+      if (typeof exitFn === 'function') {
+        try {
+          const result = exitFn.call(document);
+          if (result && typeof result.catch === 'function') {
+            result.catch(() => {});
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    if (isPseudoFullscreen) {
+      exitPseudoFullscreen();
+    } else {
+      syncFullscreenUI();
+    }
+  }
+
+  function toggleStageFullscreen(e) {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (isStageFullscreen()) {
+      exitStageFullscreen();
+    } else {
+      enterStageFullscreen();
+    }
+  }
+
+  fullscreenBtn.addEventListener('click', toggleStageFullscreen);
+  if (fsExitBtn) {
+    fsExitBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      exitStageFullscreen();
+    });
+  }
+
+  // Tapping Viewer shield or stage surface reveals floating fullscreen controls
+  viewerShield.addEventListener('click', (e) => {
+    if (isStageFullscreen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      bumpFsBarActivity();
+    }
+  });
+  videoStage.addEventListener('pointermove', () => {
+    if (isStageFullscreen()) bumpFsBarActivity();
+  });
+  videoStage.addEventListener('pointerdown', () => {
+    if (isStageFullscreen()) bumpFsBarActivity();
+  });
+  if (stageFsBar) {
+    stageFsBar.addEventListener('pointerdown', (e) => e.stopPropagation());
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    fullscreenGuardUntil = Date.now() + 650;
+    ignoreYtEventsUntil = Math.max(ignoreYtEventsUntil, fullscreenGuardUntil);
+    syncFullscreenUI();
+  });
+  document.addEventListener('webkitfullscreenchange', () => {
+    fullscreenGuardUntil = Date.now() + 650;
+    ignoreYtEventsUntil = Math.max(ignoreYtEventsUntil, fullscreenGuardUntil);
+    syncFullscreenUI();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isPseudoFullscreen) {
+      exitPseudoFullscreen();
+    }
+  });
+
+  // Soft-keyboard-safe chat inset via visualViewport
+  function updateKeyboardInset() {
+    if (!window.visualViewport) return;
+    const vv = window.visualViewport;
+    const inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    document.documentElement.style.setProperty('--kb-inset', `${inset}px`);
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', updateKeyboardInset);
+    window.visualViewport.addEventListener('scroll', updateKeyboardInset);
+  }
+
+  // Manual Resync pill click
+  syncStatusPill.addEventListener('click', () => {
+    if (!currentRoomCode || isScreenShareActive()) return;
+    flashDriftIndicator();
+    socket.emit('requestSync', null, (res) => {
+      if (res && res.ok && res.state) {
+        if (res.mediaState) {
+          mediaState = res.mediaState;
+          updateVoiceAndStageModeUI();
+          renderParticipants();
+        }
+        applyServerPlaybackState(res.state, { forceSeek: true });
+      }
+    });
   });
 
   // ==================== TIMELINE UI & >2s DRIFT CORRECTION LOOP ====================
@@ -3112,10 +3642,22 @@
     }
   });
 
-  // Re-sync auth token automatically if Socket.io reconnects after brief network blip
+  // Re-sync auth token & playback automatically if Socket.io reconnects after brief network blip
   socket.on('connect', () => {
     if (authSession?.access_token) {
       socket.emit('auth-sync', { accessToken: authSession.access_token });
+    }
+    if (currentRoomCode) {
+      socket.emit('requestSync', null, (res) => {
+        if (res && res.ok && res.state) {
+          if (res.mediaState) {
+            mediaState = res.mediaState;
+            updateVoiceAndStageModeUI();
+            renderParticipants();
+          }
+          applyServerPlaybackState(res.state, { forceSeek: false });
+        }
+      });
     }
   });
 
@@ -3135,6 +3677,7 @@
       playbackRate: Number(state.playbackRate) || 1,
       receivedAt: Date.now()
     };
+    updatePlayButtonVisual(syncedState.isPlaying);
     syncActivePlayerToState({ forceSeek: false, isDriftCorrection: true });
   });
 
@@ -3170,6 +3713,6 @@
     resetToLanding(message || 'You were removed from the room by the Host.');
   });
 
-  // Restore saved session on boot
-  restoreSessionOnLoad();
+  // Initialize browser Supabase client (PKCE) and restore any saved session on boot
+  initBrowserSupabaseAndSession();
 })();

@@ -2,8 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>WatchTogether — Real-Time Co-Watching</title>
+  <meta name="description" content="Private, real-time co-watching rooms for YouTube, direct HTML5 video, voice chat, and desktop screen sharing.">
+  <meta property="og:title" content="WatchTogether — Real-Time Co-Watching">
+  <meta property="og:description" content="Watch YouTube & HTML5 videos, talk on voice, and share your screen together in private synced rooms.">
+  <meta property="og:type" content="website">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563EB'/%3E%3Crect x='5' y='8' width='22' height='16' rx='3' fill='none' stroke='%23FFFFFF' stroke-width='2.4'/%3E%3Cpolygon points='13.5 12.5 20 16 13.5 19.5' fill='%23FFFFFF'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -448,10 +453,73 @@
             <!-- Click shield for Viewers so direct clicks don't locally desync YouTube iframe -->
             <div id="viewer-shield" class="viewer-shield" hidden></div>
 
+            <!-- Fallback banner if incoming screen share autoplay/unmute is blocked -->
+            <div id="screen-autoplay-banner" class="autoplay-banner screen-autoplay-banner" hidden>
+              <button type="button" id="screen-autoplay-resume-btn" class="btn btn-primary">
+                Tap to play / unmute stream
+              </button>
+            </div>
+
             <!-- Fallback banner if browser blocks unmuted autoplay -->
             <div id="autoplay-banner" class="autoplay-banner" hidden>
               <button type="button" id="autoplay-resume-btn" class="btn btn-primary">
                 Click to Sync Playback
+              </button>
+            </div>
+
+            <!-- Floating Fullscreen Overlay Controls (shown only while stage is in fullscreen/pseudo-fullscreen) -->
+            <div id="stage-fs-bar" class="stage-fs-bar" aria-label="Fullscreen controls">
+              <div class="stage-fs-left">
+                <button
+                  type="button"
+                  id="fs-play-pause-btn"
+                  class="btn btn-fs"
+                  aria-label="Play video"
+                  hidden
+                >
+                  <svg id="fs-icon-play" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                    <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                  </svg>
+                  <svg id="fs-icon-pause" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true" hidden>
+                    <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                    <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+                  </svg>
+                  <span id="fs-play-pause-text">Play</span>
+                </button>
+
+                <button
+                  type="button"
+                  id="fs-mute-btn"
+                  class="btn btn-fs"
+                  aria-label="Mute local audio"
+                >
+                  <svg id="fs-icon-unmuted" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+                  </svg>
+                  <svg id="fs-icon-muted" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                    <line x1="23" y1="9" x2="17" y2="15"></line>
+                    <line x1="17" y1="9" x2="23" y2="15"></line>
+                  </svg>
+                  <span id="fs-mute-text">Mute</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                id="fs-exit-btn"
+                class="btn btn-fs btn-fs-exit"
+                aria-label="Exit fullscreen"
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="4 14 10 14 10 20"></polyline>
+                  <polyline points="20 10 14 10 14 4"></polyline>
+                  <line x1="14" y1="10" x2="21" y2="3"></line>
+                  <line x1="3" y1="21" x2="10" y2="14"></line>
+                </svg>
+                <span>Exit Fullscreen</span>
               </button>
             </div>
           </div>
@@ -541,7 +609,13 @@
 
               <!-- Local Viewer Controls (Always enabled for everyone) -->
               <div class="controls-group local-controls-group">
-                <span id="sync-status-pill" class="sync-pill">Synced</span>
+                <button
+                  type="button"
+                  id="sync-status-pill"
+                  class="sync-pill sync-pill-btn"
+                  title="Click to resync playback"
+                  aria-label="Playback sync status. Click to resync playback."
+                >Synced</button>
 
                 <div class="volume-wrap">
                   <button
@@ -611,6 +685,14 @@
             </div>
 
             <div class="voice-bar-actions">
+              <button
+                type="button"
+                id="voice-enable-audio-btn"
+                class="btn btn-amber btn-sm"
+                hidden
+              >
+                Tap to enable audio
+              </button>
               <button
                 type="button"
                 id="voice-mute-btn"
@@ -714,6 +796,10 @@
         >
           Room Guidelines &amp; Host Controls
         </button>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <a href="/terms.html" class="footer-link">Terms</a>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <a href="/privacy.html" class="footer-link">Privacy</a>
       </p>
     </footer>
   </div>
@@ -733,110 +819,137 @@
         </button>
       </div>
 
-      <div class="auth-mode-switch" role="group" aria-label="Authentication mode">
-        <button type="button" id="switch-login-tab-btn" class="mode-btn is-active" aria-pressed="true">
-          Log In
-        </button>
-        <button type="button" id="switch-signup-tab-btn" class="mode-btn" aria-pressed="false">
-          Sign Up
-        </button>
-      </div>
-
       <div id="auth-dialog-alert" class="alert-banner" role="alert" hidden></div>
 
-      <!-- Log In Form (separate form element for password manager current-password autofill) -->
-      <form id="login-form" class="dialog-form">
-        <div class="dialog-field">
-          <label for="login-email-input">Email</label>
-          <input
-            type="email"
-            id="login-email-input"
-            name="email"
-            autocomplete="username"
-            spellcheck="false"
-            required
-          >
-        </div>
+      <!-- Primary OAuth Option: SMTP-free Google Sign-In -->
+      <div class="google-auth-section">
+        <button type="button" id="google-signin-btn" class="btn btn-google btn-full">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82Z"></path>
+            <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24Z"></path>
+            <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09Z"></path>
+            <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96Z"></path>
+          </svg>
+          <span>Continue with Google</span>
+        </button>
+        <p class="auth-helper-note">Recommended — skips email confirmation limits.</p>
+      </div>
 
-        <div class="dialog-field">
-          <div class="label-with-toggle">
-            <label for="login-password-input">Password</label>
-            <button
-              type="button"
-              id="toggle-login-pw-btn"
-              class="pw-toggle-btn"
-              aria-pressed="false"
-            >
-              Show
+      <details id="email-auth-details" class="email-auth-details">
+        <summary>Or use email &amp; password</summary>
+
+        <div class="email-auth-body">
+          <div class="auth-mode-switch" role="group" aria-label="Authentication mode">
+            <button type="button" id="switch-login-tab-btn" class="mode-btn is-active" aria-pressed="true">
+              Log In
+            </button>
+            <button type="button" id="switch-signup-tab-btn" class="mode-btn" aria-pressed="false">
+              Sign Up
             </button>
           </div>
-          <input
-            type="password"
-            id="login-password-input"
-            name="password"
-            autocomplete="current-password"
-            minlength="6"
-            required
-          >
-        </div>
 
-        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-full">
-          Log In
-        </button>
-      </form>
+          <!-- Log In Form (separate form element for password manager current-password autofill) -->
+          <form id="login-form" class="dialog-form">
+            <div class="dialog-field">
+              <label for="login-email-input">Email</label>
+              <input
+                type="email"
+                id="login-email-input"
+                name="email"
+                autocomplete="username"
+                spellcheck="false"
+                required
+              >
+            </div>
 
-      <!-- Sign Up Form (separate form element for password manager new-password autofill) -->
-      <form id="signup-form" class="dialog-form" hidden>
-        <div class="dialog-field">
-          <label for="signup-name-input">Display Name (1–24 chars)</label>
-          <input
-            type="text"
-            id="signup-name-input"
-            name="displayName"
-            autocomplete="nickname"
-            maxlength="24"
-            required
-          >
-        </div>
+            <div class="dialog-field">
+              <div class="label-with-toggle">
+                <label for="login-password-input">Password</label>
+                <button
+                  type="button"
+                  id="toggle-login-pw-btn"
+                  class="pw-toggle-btn"
+                  aria-pressed="false"
+                >
+                  Show
+                </button>
+              </div>
+              <input
+                type="password"
+                id="login-password-input"
+                name="password"
+                autocomplete="current-password"
+                minlength="6"
+                required
+              >
+            </div>
 
-        <div class="dialog-field">
-          <label for="signup-email-input">Email</label>
-          <input
-            type="email"
-            id="signup-email-input"
-            name="email"
-            autocomplete="username"
-            spellcheck="false"
-            required
-          >
-        </div>
-
-        <div class="dialog-field">
-          <div class="label-with-toggle">
-            <label for="signup-password-input">Password (6+ chars)</label>
-            <button
-              type="button"
-              id="toggle-signup-pw-btn"
-              class="pw-toggle-btn"
-              aria-pressed="false"
-            >
-              Show
+            <button type="submit" id="login-submit-btn" class="btn btn-primary btn-full">
+              Log In
             </button>
-          </div>
-          <input
-            type="password"
-            id="signup-password-input"
-            name="new-password"
-            autocomplete="new-password"
-            minlength="6"
-            required
-          >
-        </div>
+          </form>
 
-        <button type="submit" id="signup-submit-btn" class="btn btn-primary btn-full">
-          Create Account
-        </button>
-      </form>
+          <!-- Sign Up Form (separate form element for password manager new-password autofill) -->
+          <form id="signup-form" class="dialog-form" hidden>
+            <div class="dialog-field">
+              <label for="signup-name-input">Display Name (1–24 chars)</label>
+              <input
+                type="text"
+                id="signup-name-input"
+                name="displayName"
+                autocomplete="nickname"
+                maxlength="24"
+                required
+              >
+            </div>
+
+            <div class="dialog-field">
+              <label for="signup-email-input">Email</label>
+              <input
+                type="email"
+                id="signup-email-input"
+                name="email"
+                autocomplete="username"
+                spellcheck="false"
+                required
+              >
+            </div>
+
+            <div class="dialog-field">
+              <div class="label-with-toggle">
+                <label for="signup-password-input">Password (6+ chars)</label>
+                <button
+                  type="button"
+                  id="toggle-signup-pw-btn"
+                  class="pw-toggle-btn"
+                  aria-pressed="false"
+                >
+                  Show
+                </button>
+              </div>
+              <input
+                type="password"
+                id="signup-password-input"
+                name="new-password"
+                autocomplete="new-password"
+                minlength="6"
+                required
+              >
+            </div>
+
+            <button type="submit" id="signup-submit-btn" class="btn btn-primary btn-full">
+              Create Account
+            </button>
+          </form>
+        </div>
+      </details>
+
+      <p class="auth-legal-note">
+        By signing in, you agree to our
+        <a href="/terms.html" class="footer-link">Terms of Service</a>
+        and
+        <a href="/privacy.html" class="footer-link">Privacy Policy</a>.
+      </p>
     </div>
   </dialog>
 
@@ -1000,6 +1113,7 @@
   <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
 
   <script src="/socket.io/socket.io.js"></script>
+  <script src="/vendor/supabase.js"></script>
   <script src="https://www.youtube.com/iframe_api" async></script>
   <script src="/app.js"></script>
 </body>

@@ -16,11 +16,20 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '16kb' }));
 
+// Baseline HTTP security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'DENY');
+  next();
+});
+
 const server = http.createServer(app);
 const io = new Server(server);
 
 const PORT = process.env.PORT || 3000;
 const HOST = '0.0.0.0';
+const MAX_ROOM_SIZE = 12;
 const ALLOWED_SPEEDS = [0.5, 1, 1.25, 1.5, 2];
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ALLOWED_RTC_CHANNELS = ['voice', 'screen'];
@@ -104,6 +113,14 @@ const reportRateLimiter = createExpressRateLimiter({
   maxRequests: 5,
   message: 'Report limit reached. Please wait a few minutes before submitting another report.'
 });
+
+function getSocketIp(socket) {
+  const xff = socket?.handshake?.headers?.['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return socket?.handshake?.address || socket?.id || 'unknown';
+}
 
 // ==================== SANITIZATION & VALIDATION HELPERS ====================
 function stripControlChars(str) {
@@ -209,10 +226,14 @@ async function ensureAndLoadProfile(authUser) {
     return existing;
   }
 
-  // Fallback if auth user existed before schema trigger was applied
+  // Fallback if auth user existed before schema trigger was applied (OAuth-safe order)
+  const meta = authUser.user_metadata || {};
   const fallbackName = sanitizeName(
-    authUser.user_metadata?.display_name || authUser.email?.split('@')[0],
-    'Member'
+    meta.display_name ||
+      meta.full_name ||
+      meta.name ||
+      authUser.email?.split('@')[0],
+    'Host'
   );
 
   const { data: inserted } = await supabaseAdmin
@@ -326,6 +347,26 @@ app.get('/api/ice-servers', (_req, res) => {
 
 app.get('/api/auth/status', (_req, res) => {
   res.status(200).json({ configured: isSupabaseConfigured });
+});
+
+// Public browser config ONLY — never expose SUPABASE_SECRET_KEY
+app.get('/api/public-config', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({
+    configured: isSupabaseConfigured,
+    supabaseUrl: isSupabaseConfigured ? process.env.SUPABASE_URL || '' : '',
+    supabasePublishableKey: isSupabaseConfigured
+      ? process.env.SUPABASE_PUBLISHABLE_KEY || ''
+      : ''
+  });
+});
+
+// Serve the installed Supabase browser UMD bundle locally (avoids external CDN failure)
+app.get('/vendor/supabase.js', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(
+    path.join(__dirname, 'node_modules', '@supabase', 'supabase-js', 'dist', 'umd', 'supabase.js')
+  );
 });
 
 // ==================== PHASE 3: AUTH REST ENDPOINTS ====================
@@ -472,7 +513,7 @@ app.post('/api/auth/logout', async (req, res) => {
   const token = extractBearerToken(req) || stripControlChars(req.body?.access_token);
   if (token && isSupabaseConfigured && supabaseAdmin) {
     try {
-      await supabaseAdmin.auth.admin.signOut(token);
+      await supabaseAdmin.auth.admin.signOut(token, 'local');
     } catch {
       // Best-effort token revocation
     }
@@ -972,6 +1013,17 @@ io.on('connection', (socket) => {
 
   // ==================== HYBRID CREATE ROOM (ACCOUNT REQUIRED) ====================
   async function handleCreateRoom(payload = {}, callback) {
+    if (!checkRateLimit(`sock-create:${getSocketIp(socket)}`, 60_000, 8)) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          code: 'RATE_LIMITED',
+          error: 'Too many room creation attempts. Please wait a minute and try again.'
+        });
+      }
+      return;
+    }
+
     if (!isSupabaseConfigured || !supabaseAdmin) {
       if (typeof callback === 'function') {
         callback({
@@ -1192,6 +1244,17 @@ io.on('connection', (socket) => {
 
   // ==================== HYBRID JOIN ROOM (GUESTS ALLOWED) ====================
   async function handleJoinRoom(payload = {}, callback) {
+    if (!checkRateLimit(`sock-join:${getSocketIp(socket)}`, 60_000, 15)) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          code: 'RATE_LIMITED',
+          error: 'Too many join attempts. Please wait a minute and try again.'
+        });
+      }
+      return;
+    }
+
     const normalizedCode = stripControlChars(payload.roomCode).toUpperCase();
     if (!/^[A-Z0-9]{6}$/.test(normalizedCode)) {
       if (typeof callback === 'function') {
@@ -1247,6 +1310,18 @@ io.on('connection', (socket) => {
         callback({
           ok: false,
           error: 'Room not found or not currently active. Ask the Host to open the room first.'
+        });
+      }
+      return;
+    }
+
+    const alreadyInThisRoom = room.participants.has(socket.id);
+    if (!alreadyInThisRoom && room.participants.size >= MAX_ROOM_SIZE) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          code: 'ROOM_FULL',
+          error: `This room is full (max ${MAX_ROOM_SIZE} people).`
         });
       }
       return;
@@ -1355,13 +1430,25 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const trimmedUrl = stripControlChars(videoUrl);
-    if (!['youtube', 'html5'].includes(videoType) || !trimmedUrl) {
+    if (!checkRateLimit(`sock-ctrl:${socket.id}`, 10_000, 25)) {
       if (typeof callback === 'function') {
-        callback({ ok: false, error: 'Please provide a valid YouTube or direct video URL.' });
+        callback({ ok: false, error: 'Slow down — too many playback actions.' });
       }
       return;
     }
+
+    const urlCheck = validateHttpUrl(videoUrl);
+    if (!['youtube', 'html5'].includes(videoType) || !urlCheck.ok || !urlCheck.url) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          error: urlCheck.error || 'Please provide a valid YouTube or direct video URL.'
+        });
+      }
+      return;
+    }
+
+    const trimmedUrl = urlCheck.url;
 
     ctx.room.state = {
       videoType,
@@ -1396,6 +1483,7 @@ io.on('connection', (socket) => {
     const ctx = getSocketContext(socket);
     if (!ctx || !canControlPlayback(ctx.participant)) return;
     if (ctx.room.state.videoType === 'none' || ctx.room.screenSharerId) return;
+    if (!checkRateLimit(`sock-ctrl:${socket.id}`, 10_000, 25)) return;
 
     const nextTimestamp =
       Number.isFinite(Number(timestamp)) && Number(timestamp) >= 0
@@ -1420,6 +1508,7 @@ io.on('connection', (socket) => {
     const ctx = getSocketContext(socket);
     if (!ctx || !canControlPlayback(ctx.participant)) return;
     if (ctx.room.state.videoType === 'none') return;
+    if (!checkRateLimit(`sock-ctrl:${socket.id}`, 10_000, 25)) return;
 
     if (ended && !ctx.room.state.isPlaying) return;
 
@@ -1448,6 +1537,7 @@ io.on('connection', (socket) => {
     const ctx = getSocketContext(socket);
     if (!ctx || !canControlPlayback(ctx.participant)) return;
     if (ctx.room.state.videoType === 'none') return;
+    if (!checkRateLimit(`sock-ctrl:${socket.id}`, 10_000, 25)) return;
 
     const targetTime = Number(timestamp);
     if (!Number.isFinite(targetTime) || targetTime < 0) return;
@@ -1473,6 +1563,7 @@ io.on('connection', (socket) => {
     const ctx = getSocketContext(socket);
     if (!ctx || !canControlPlayback(ctx.participant)) return;
     if (ctx.room.state.videoType === 'none') return;
+    if (!checkRateLimit(`sock-ctrl:${socket.id}`, 10_000, 25)) return;
 
     const nextRate = Number(playbackRate);
     if (!ALLOWED_SPEEDS.includes(nextRate)) return;
@@ -1583,6 +1674,13 @@ io.on('connection', (socket) => {
     if (!ctx) {
       if (typeof callback === 'function') {
         callback({ ok: false, error: 'Not currently in a room.' });
+      }
+      return;
+    }
+
+    if (!checkRateLimit(`sock-chat:${socket.id}`, 10_000, 12)) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Slow down — too many messages.' });
       }
       return;
     }
