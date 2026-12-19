@@ -42,6 +42,9 @@
           <span id="auth-user-name" class="account-name">Member</span>
           <span id="auth-plan-badge" class="plan-badge plan-free">Free</span>
         </span>
+        <a href="/admin.html" id="admin-dashboard-link" class="btn btn-secondary btn-sm" hidden>
+          Admin
+        </a>
         <button type="button" id="focus-saved-rooms-btn" class="btn btn-secondary btn-sm">
           <span>Saved Rooms</span>
           <span id="saved-rooms-count-pill" class="tab-count">0</span>
@@ -131,7 +134,17 @@
               </button>
             </div>
 
-            <!-- Shown when signed in -->
+            <!-- Shown when signed in WITHOUT hosting access (opt-in default-deny) -->
+            <div id="create-pending-panel" class="create-locked-panel" hidden>
+              <p class="locked-note">
+                Your account doesn&apos;t have hosting access yet. Ask the admin to enable it—you can still join rooms using an invite link.
+              </p>
+              <button type="button" id="check-hosting-access-btn" class="btn btn-secondary btn-full">
+                Check Access
+              </button>
+            </div>
+
+            <!-- Shown when signed in WITH hosting access -->
             <div id="create-unlocked-panel" class="create-unlocked-panel" hidden>
               <div>
                 <label for="create-room-title-input" class="sub-label">Room Title (optional)</label>

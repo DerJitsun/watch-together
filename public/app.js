@@ -12,6 +12,8 @@
   // Read any persisted Supabase session before opening the initial Socket.io connection
   let authSession = readStoredSession();
   let authProfile = null;
+  let authIsAdmin = false;
+  let authCanHost = false;
   let savedRooms = [];
   let reopenReportAfterAuth = false;
   let supabaseBrowser = null;
@@ -32,6 +34,7 @@
   const openSignupBtn = document.getElementById('open-signup-btn');
   const authUserNameEl = document.getElementById('auth-user-name');
   const authPlanBadgeEl = document.getElementById('auth-plan-badge');
+  const adminDashboardLink = document.getElementById('admin-dashboard-link');
   const focusSavedRoomsBtn = document.getElementById('focus-saved-rooms-btn');
   const savedRoomsCountPill = document.getElementById('saved-rooms-count-pill');
   const logoutBtn = document.getElementById('logout-btn');
@@ -46,6 +49,8 @@
 
   const hostAccessTag = document.getElementById('host-access-tag');
   const createLockedPanel = document.getElementById('create-locked-panel');
+  const createPendingPanel = document.getElementById('create-pending-panel');
+  const checkHostingAccessBtn = document.getElementById('check-hosting-access-btn');
   const createSigninTriggerBtn = document.getElementById('create-signin-trigger-btn');
   const createUnlockedPanel = document.getElementById('create-unlocked-panel');
   const createRoomTitleInput = document.getElementById('create-room-title-input');
@@ -549,16 +554,37 @@
   // ==================== PHASE 3: AUTHENTICATION & SAVED ROOMS ====================
   function updateAuthUI() {
     const signedIn = Boolean(authSession?.access_token && authProfile);
+    const canHostNow = signedIn && authCanHost;
 
     authGuestBar.hidden = signedIn;
     authUserBar.hidden = !signedIn;
+    if (adminDashboardLink) {
+      adminDashboardLink.hidden = !(signedIn && authIsAdmin);
+    }
 
     createLockedPanel.hidden = signedIn;
-    createUnlockedPanel.hidden = !signedIn;
-    savedRoomsSection.hidden = !signedIn;
+    if (createPendingPanel) {
+      createPendingPanel.hidden = !(signedIn && !authCanHost);
+    }
+    createUnlockedPanel.hidden = !canHostNow;
+    savedRoomsSection.hidden = !canHostNow;
+    focusSavedRoomsBtn.hidden = !canHostNow;
 
-    hostAccessTag.textContent = signedIn ? 'Ready to host' : 'Account required';
-    hostAccessTag.classList.toggle('is-unlocked', signedIn);
+    createRoomBtn.disabled = !canHostNow;
+    saveRoomCheckbox.disabled = !canHostNow;
+    createRoomTitleInput.disabled = !canHostNow;
+    createDefaultUrlInput.disabled = !canHostNow;
+
+    if (!signedIn) {
+      hostAccessTag.textContent = 'Account required';
+      hostAccessTag.classList.remove('is-unlocked');
+    } else if (canHostNow) {
+      hostAccessTag.textContent = 'Ready to host';
+      hostAccessTag.classList.add('is-unlocked');
+    } else {
+      hostAccessTag.textContent = 'Access pending';
+      hostAccessTag.classList.remove('is-unlocked');
+    }
 
     if (signedIn) {
       authUserNameEl.textContent = authProfile.display_name || 'Member';
@@ -654,6 +680,22 @@
   closeAuthDialogBtn.addEventListener('click', () => authDialog.close());
   switchLoginTabBtn.addEventListener('click', () => switchAuthTab('login'));
   switchSignupTabBtn.addEventListener('click', () => switchAuthTab('signup'));
+
+  if (checkHostingAccessBtn) {
+    checkHostingAccessBtn.addEventListener('click', async () => {
+      checkHostingAccessBtn.disabled = true;
+      try {
+        await verifyAndApplyActiveSession();
+        if (authCanHost) {
+          showToast('Hosting access is now enabled!');
+        } else {
+          showToast('Still waiting for hosting access from the admin.');
+        }
+      } finally {
+        checkHostingAccessBtn.disabled = false;
+      }
+    });
+  }
 
   focusSavedRoomsBtn.addEventListener('click', () => {
     savedRoomsSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -785,6 +827,8 @@
         } else if (event === 'SIGNED_OUT') {
           writeStoredSession(null);
           authProfile = null;
+          authIsAdmin = false;
+          authCanHost = false;
           savedRooms = [];
           syncSocketAuth(!currentRoomCode);
           updateAuthUI();
@@ -823,6 +867,8 @@
       const { status, data } = await authorizedFetch('/api/auth/me');
       if (status === 503) {
         authProfile = null;
+        authIsAdmin = false;
+        authCanHost = false;
         updateAuthUI();
         return;
       }
@@ -830,6 +876,8 @@
       if (status !== 200 || !data?.profile) {
         writeStoredSession(null);
         authProfile = null;
+        authIsAdmin = false;
+        authCanHost = false;
         syncSocketAuth(!currentRoomCode);
         updateAuthUI();
         return;
@@ -838,6 +886,8 @@
       if (data.isGloballyBanned || data.profile.is_banned) {
         writeStoredSession(null);
         authProfile = null;
+        authIsAdmin = false;
+        authCanHost = false;
         syncSocketAuth(!currentRoomCode);
         updateAuthUI();
         showBannerNotice(landingAlert, 'Your account has been suspended.', true);
@@ -845,9 +895,16 @@
       }
 
       authProfile = data.profile;
+      authIsAdmin = Boolean(data.isAdmin);
+      authCanHost = Boolean(data.canHost);
       syncSocketAuth(false);
       updateAuthUI();
-      await fetchSavedRooms();
+      if (authCanHost) {
+        await fetchSavedRooms();
+      } else {
+        savedRooms = [];
+        renderSavedRoomsList();
+      }
     } catch {
       // Network error on load; keep UI usable for guest joining
     }
@@ -891,8 +948,7 @@
       authProfile = data.profile;
       loginPasswordInput.value = '';
       syncSocketAuth(!currentRoomCode);
-      updateAuthUI();
-      await fetchSavedRooms();
+      await verifyAndApplyActiveSession();
       authDialog.close();
 
       if (reopenReportAfterAuth && currentRoomCode) {
@@ -949,8 +1005,7 @@
         writeStoredSession(data.session);
         authProfile = data.profile;
         syncSocketAuth(!currentRoomCode);
-        updateAuthUI();
-        await fetchSavedRooms();
+        await verifyAndApplyActiveSession();
         authDialog.close();
 
         if (reopenReportAfterAuth && currentRoomCode) {
@@ -976,6 +1031,8 @@
     }
     writeStoredSession(null);
     authProfile = null;
+    authIsAdmin = false;
+    authCanHost = false;
     savedRooms = [];
     syncSocketAuth(true);
     updateAuthUI();
@@ -1583,6 +1640,15 @@
   createRoomBtn.addEventListener('click', () => {
     if (!authSession?.access_token || !authProfile) {
       openAuthDialog('login', 'Please log in or sign up to create and host a room.', true);
+      return;
+    }
+
+    if (!authCanHost) {
+      showBannerNotice(
+        landingAlert,
+        "Your account doesn't have hosting access yet. Ask the admin to enable it—you can still join rooms using an invite link.",
+        true
+      );
       return;
     }
 

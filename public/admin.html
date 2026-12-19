@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Admin Dashboard — WatchTogether</title>
+  <meta name="description" content="Read-only admin overview for WatchTogether signup counts, live rooms, and moderation reports.">
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563EB'/%3E%3Crect x='5' y='8' width='22' height='16' rx='3' fill='none' stroke='%23FFFFFF' stroke-width='2.4'/%3E%3Cpolygon points='13.5 12.5 20 16 13.5 19.5' fill='%23FFFFFF'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="landing-topbar">
+      <div class="topbar-brand">
+        <span class="brand-icon-sm" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="15" rx="3"></rect>
+            <polygon points="10 9 15 11.5 10 14 10 9" fill="currentColor"></polygon>
+          </svg>
+        </span>
+        <span class="brand-title-text">WatchTogether</span>
+        <span class="hybrid-pill">Admin Dashboard</span>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="admin-user-chip" class="account-chip" hidden>
+          <span id="admin-user-name" class="account-name">Admin</span>
+          <span class="plan-badge plan-host_pro">Admin</span>
+        </span>
+        <button type="button" id="admin-refresh-btn" class="btn btn-secondary btn-sm" hidden>
+          Refresh
+        </button>
+        <button type="button" id="admin-logout-btn" class="btn btn-ghost btn-sm" hidden>
+          Log Out
+        </button>
+        <a href="/" class="btn btn-secondary btn-sm">Back to App</a>
+      </div>
+    </header>
+
+    <main class="admin-page">
+      <div id="admin-alert" class="alert-banner admin-alert" role="alert" hidden></div>
+
+      <!-- Shown while checking auth -->
+      <section id="admin-loading-card" class="admin-state-card" aria-live="polite">
+        <h1>Loading Admin Dashboard…</h1>
+        <p class="box-desc">Checking your session and loading read-only stats.</p>
+      </section>
+
+      <!-- Shown when signed out -->
+      <section id="admin-login-card" class="admin-state-card" hidden>
+        <h1>Admin Sign In</h1>
+        <p class="box-desc">Sign in with your administrator WatchTogether account to view signup breakdowns, manage hosting access, and monitor live rooms.</p>
+        <div class="admin-login-actions">
+          <button type="button" id="admin-google-btn" class="btn btn-google btn-full">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82Z"></path>
+              <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24Z"></path>
+              <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09Z"></path>
+              <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96Z"></path>
+            </svg>
+            <span>Continue with Google</span>
+          </button>
+          <a href="/" class="btn btn-secondary btn-full">Return to WatchTogether</a>
+        </div>
+      </section>
+
+      <!-- Shown when signed in as non-admin -->
+      <section id="admin-denied-card" class="admin-state-card" hidden>
+        <h1>Admin Access Required</h1>
+        <p class="box-desc">Your current account does not have admin permission to view this dashboard.</p>
+        <div class="admin-login-actions">
+          <a href="/" class="btn btn-primary btn-full">Return to WatchTogether</a>
+        </div>
+      </section>
+
+      <!-- Main Read-Only Admin Dashboard -->
+      <div id="admin-dashboard" class="admin-dashboard" hidden>
+        <div class="admin-header-row">
+          <div>
+            <h1>App Overview</h1>
+            <p class="legal-meta">Signup breakdown, hosting-access management, moderation reports, and live in-memory sessions.</p>
+          </div>
+          <p id="admin-updated-at" class="admin-updated-at">Last updated: —</p>
+        </div>
+
+        <!-- KPI Cards -->
+        <section class="admin-kpi-grid" aria-label="Key metrics">
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Total Users</span>
+            <strong id="stat-total-users" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Signups (24h)</span>
+            <strong id="stat-signups-24h" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Signups (7d)</span>
+            <strong id="stat-signups-7d" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Google Signups</span>
+            <strong id="stat-google-signups" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Email Signups</span>
+            <strong id="stat-email-signups" class="admin-kpi-value">0</strong>
+            <span id="stat-email-confirm-note" class="admin-kpi-sub">0 confirmed · 0 unconfirmed</span>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Saved Rooms</span>
+            <strong id="stat-saved-rooms" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Live Rooms</span>
+            <strong id="stat-live-rooms" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Live Viewers</span>
+            <strong id="stat-live-viewers" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">In Voice</span>
+            <strong id="stat-live-voice" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Open Reports</span>
+            <strong id="stat-open-reports" class="admin-kpi-value">0</strong>
+          </article>
+          <article class="admin-kpi-card">
+            <span class="admin-kpi-label">Active Ban Rows</span>
+            <strong id="stat-total-bans" class="admin-kpi-value">0</strong>
+          </article>
+        </section>
+
+        <!-- Users & Hosting Access Management Table -->
+        <section class="admin-panel" aria-labelledby="recent-users-heading">
+          <div class="admin-panel-header">
+            <h2 id="recent-users-heading">Users &amp; Hosting Access (Latest 50)</h2>
+            <span id="provider-breakdown-note" class="mode-subtle-note"></span>
+          </div>
+          <p id="recent-users-empty" class="admin-empty" hidden>No user profiles found yet.</p>
+          <div class="admin-table-wrap">
+            <table class="admin-table" aria-label="Users and hosting access management">
+              <thead>
+                <tr>
+                  <th scope="col">Display Name</th>
+                  <th scope="col">Email</th>
+                  <th scope="col">Sign-In</th>
+                  <th scope="col">Role</th>
+                  <th scope="col">Plan</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Hosting</th>
+                  <th scope="col">Joined</th>
+                  <th scope="col">Action</th>
+                </tr>
+              </thead>
+              <tbody id="recent-users-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Live Rooms Table -->
+        <section class="admin-panel" aria-labelledby="live-rooms-heading">
+          <div class="admin-panel-header">
+            <h2 id="live-rooms-heading">Live Rooms (In Memory)</h2>
+          </div>
+          <p id="live-rooms-empty" class="admin-empty">No active watch rooms right now.</p>
+          <div class="admin-table-wrap">
+            <table class="admin-table" aria-label="Live in-memory rooms">
+              <thead>
+                <tr>
+                  <th scope="col">Code</th>
+                  <th scope="col">Title</th>
+                  <th scope="col">Viewers</th>
+                  <th scope="col">Voice</th>
+                  <th scope="col">Screen Share</th>
+                </tr>
+              </thead>
+              <tbody id="live-rooms-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Recent Reports Table -->
+        <section class="admin-panel" aria-labelledby="recent-reports-heading">
+          <div class="admin-panel-header">
+            <h2 id="recent-reports-heading">Recent Reports (Last 10)</h2>
+          </div>
+          <p id="recent-reports-empty" class="admin-empty">No moderation reports submitted yet.</p>
+          <div class="admin-table-wrap">
+            <table class="admin-table" aria-label="Recent moderation reports">
+              <thead>
+                <tr>
+                  <th scope="col">Room</th>
+                  <th scope="col">Reported User</th>
+                  <th scope="col">Reason</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Submitted</th>
+                </tr>
+              </thead>
+              <tbody id="recent-reports-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="app-footer">
+      <p>
+        WatchTogether admin dashboard.
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <a href="/terms.html" class="footer-link">Terms</a>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <a href="/privacy.html" class="footer-link">Privacy</a>
+      </p>
+    </footer>
+  </div>
+
+  <script src="/vendor/supabase.js"></script>
+  <script src="/admin.js"></script>
+</body>
+</html>

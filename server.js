@@ -114,6 +114,13 @@ const reportRateLimiter = createExpressRateLimiter({
   message: 'Report limit reached. Please wait a few minutes before submitting another report.'
 });
 
+const adminRateLimiter = createExpressRateLimiter({
+  prefix: 'admin',
+  windowMs: 60_000,
+  maxRequests: 30,
+  message: 'Too many admin dashboard refreshes. Please wait a moment.'
+});
+
 function getSocketIp(socket) {
   const xff = socket?.handshake?.headers?.['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) {
@@ -322,6 +329,71 @@ async function requireAuth(req, res, next) {
   }
 }
 
+function isAdminUser(authUser) {
+  return Boolean(authUser?.app_metadata?.role === 'admin');
+}
+
+/**
+ * Opt-in (default-deny) hosting permission checked strictly from server-verified
+ * authUser.app_metadata (never profile.role or user_metadata):
+ *   - Admins (app_metadata.role === 'admin') can always host.
+ *   - Regular users can host ONLY when app_metadata.can_host === true.
+ */
+function canUserHost(authUser) {
+  return Boolean(isAdminUser(authUser) || authUser?.app_metadata?.can_host === true);
+}
+
+function getAuthProviderInfo(authUser) {
+  const meta = authUser?.app_metadata || {};
+  const list = Array.isArray(meta.providers)
+    ? meta.providers.map((p) => String(p || '').toLowerCase())
+    : [];
+  const primary = String(meta.provider || '').toLowerCase();
+
+  const hasGoogle = list.includes('google') || primary === 'google';
+  const hasEmail = list.includes('email') || primary === 'email';
+
+  let label = 'Other';
+  if (hasGoogle && hasEmail) label = 'Google + Email';
+  else if (hasGoogle) label = 'Google';
+  else if (hasEmail) label = 'Email';
+
+  return { hasGoogle, hasEmail, label };
+}
+
+async function listAllAuthUsers() {
+  const users = [];
+  const perPage = 100;
+  const maxPages = 20; // Safety cap: up to 2,000 users in a single dashboard snapshot
+
+  for (let page = 1; page <= maxPages; page += 1) {
+    const { data, error } = await supabaseAdmin.auth.admin.listUsers({
+      page,
+      perPage
+    });
+    if (error || !data || !Array.isArray(data.users)) {
+      break;
+    }
+    users.push(...data.users);
+    if (data.users.length < perPage) {
+      break;
+    }
+  }
+  return users;
+}
+
+function requireAdmin(req, res, next) {
+  if (req.isGloballyBanned) {
+    res.status(403).json({ error: 'Account is suspended.' });
+    return;
+  }
+  if (!isAdminUser(req.authUser)) {
+    res.status(403).json({ error: 'Admin access required.' });
+    return;
+  }
+  next();
+}
+
 // ==================== CORE HEALTH & WEBRTC ICE ROUTES ====================
 app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'ok' });
@@ -524,7 +596,9 @@ app.post('/api/auth/logout', async (req, res) => {
 app.get('/api/auth/me', requireAuth, (req, res) => {
   res.status(200).json({
     profile: req.profile,
-    isGloballyBanned: req.isGloballyBanned
+    isGloballyBanned: req.isGloballyBanned,
+    isAdmin: isAdminUser(req.authUser),
+    canHost: canUserHost(req.authUser)
   });
 });
 
@@ -565,6 +639,14 @@ app.get('/api/rooms/mine', requireAuth, async (req, res) => {
 app.patch('/api/rooms/:code', requireAuth, async (req, res) => {
   if (req.isGloballyBanned) {
     res.status(403).json({ error: 'Account is suspended.' });
+    return;
+  }
+
+  if (!canUserHost(req.authUser)) {
+    res.status(403).json({
+      code: 'HOST_DISABLED',
+      error: "Your account doesn't have hosting access yet."
+    });
     return;
   }
 
@@ -742,6 +824,203 @@ app.post('/api/reports', requireAuth, reportRateLimiter, async (req, res) => {
     });
   } catch {
     res.status(500).json({ error: 'Unexpected error submitting report.' });
+  }
+});
+
+// ==================== READ-ONLY ADMIN STATS & HOSTING ACCESS API ====================
+app.get('/api/admin/stats', requireAuth, requireAdmin, adminRateLimiter, async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const nowMs = Date.now();
+  const since24h = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+  const since7d = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+
+  try {
+    const [
+      totalUsersRes,
+      signups24hRes,
+      signups7dRes,
+      totalSavedRoomsRes,
+      openReportsRes,
+      totalBansRes,
+      recentProfilesRes,
+      recentReportsRes,
+      allAuthUsers
+    ] = await Promise.all([
+      supabaseAdmin.from('profiles').select('*', { count: 'exact', head: true }),
+      supabaseAdmin
+        .from('profiles')
+        .select('*', { count: 'exact', head: true })
+        .gte('created_at', since24h),
+      supabaseAdmin
+        .from('profiles')
+        .select('*', { count: 'exact', head: true })
+        .gte('created_at', since7d),
+      supabaseAdmin.from('rooms').select('*', { count: 'exact', head: true }),
+      supabaseAdmin
+        .from('reports')
+        .select('*', { count: 'exact', head: true })
+        .eq('status', 'open'),
+      supabaseAdmin.from('bans').select('*', { count: 'exact', head: true }),
+      supabaseAdmin
+        .from('profiles')
+        .select('id, display_name, role, plan, is_banned, created_at')
+        .order('created_at', { ascending: false })
+        .limit(50),
+      supabaseAdmin
+        .from('reports')
+        .select('room_code, reported_display_name, reason, status, created_at')
+        .order('created_at', { ascending: false })
+        .limit(10),
+      listAllAuthUsers()
+    ]);
+
+    const providerCounts = {
+      emailOnly: 0,
+      googleOnly: 0,
+      both: 0,
+      other: 0,
+      emailTotal: 0,
+      googleTotal: 0,
+      emailConfirmed: 0,
+      emailUnconfirmed: 0
+    };
+    const authById = new Map();
+
+    for (const authUser of allAuthUsers) {
+      authById.set(authUser.id, authUser);
+      const info = getAuthProviderInfo(authUser);
+      if (info.hasEmail) {
+        providerCounts.emailTotal += 1;
+        if (authUser.email_confirmed_at) {
+          providerCounts.emailConfirmed += 1;
+        } else {
+          providerCounts.emailUnconfirmed += 1;
+        }
+      }
+      if (info.hasGoogle) providerCounts.googleTotal += 1;
+
+      if (info.hasEmail && info.hasGoogle) providerCounts.both += 1;
+      else if (info.hasGoogle) providerCounts.googleOnly += 1;
+      else if (info.hasEmail) providerCounts.emailOnly += 1;
+      else providerCounts.other += 1;
+    }
+
+    const recentUsers = (Array.isArray(recentProfilesRes.data) ? recentProfilesRes.data : []).map(
+      (profileRow) => {
+        const authUser = authById.get(profileRow.id) || null;
+        const providerInfo = getAuthProviderInfo(authUser);
+        return {
+          id: profileRow.id,
+          display_name: profileRow.display_name,
+          email: authUser?.email || '',
+          provider: providerInfo.label,
+          role: profileRow.role,
+          plan: profileRow.plan,
+          is_banned: Boolean(profileRow.is_banned),
+          is_admin: isAdminUser(authUser),
+          can_host: canUserHost(authUser),
+          created_at: profileRow.created_at
+        };
+      }
+    );
+
+    const liveRoomsList = [];
+    let liveParticipants = 0;
+    let liveVoiceUsers = 0;
+
+    for (const room of rooms.values()) {
+      const pCount = room.participants.size;
+      const vCount = room.voiceUsers.size;
+      liveParticipants += pCount;
+      liveVoiceUsers += vCount;
+      liveRoomsList.push({
+        code: room.code,
+        title: room.title || 'Watch Party',
+        participantCount: pCount,
+        voiceCount: vCount,
+        hasScreenShare: Boolean(room.screenSharerId),
+        isSaved: Boolean(room.isSaved)
+      });
+    }
+
+    res.status(200).json({
+      ok: true,
+      generatedAt: new Date(nowMs).toISOString(),
+      counts: {
+        totalUsers: Number(totalUsersRes.count || allAuthUsers.length || 0),
+        signupsLast24h: Number(signups24hRes.count || 0),
+        signupsLast7d: Number(signups7dRes.count || 0),
+        totalSavedRooms: Number(totalSavedRoomsRes.count || 0),
+        openReports: Number(openReportsRes.count || 0),
+        totalBans: Number(totalBansRes.count || 0),
+        liveRooms: rooms.size,
+        liveParticipants,
+        liveVoiceUsers
+      },
+      providerCounts,
+      recentUsers,
+      recentReports: Array.isArray(recentReportsRes.data) ? recentReportsRes.data : [],
+      liveRoomsList
+    });
+  } catch {
+    res.status(500).json({ error: 'Unable to load admin stats.' });
+  }
+});
+
+// Toggle per-user hosting permission in auth.users.app_metadata (preserves existing keys)
+app.patch('/api/admin/users/:userId/hosting', requireAuth, requireAdmin, adminRateLimiter, async (req, res) => {
+  const userId = stripControlChars(req.params.userId);
+  if (!UUID_REGEX.test(userId)) {
+    res.status(400).json({ error: 'Invalid user ID format.' });
+    return;
+  }
+
+  if (typeof req.body?.canHost !== 'boolean') {
+    res.status(400).json({ error: 'canHost must be a boolean (true or false).' });
+    return;
+  }
+
+  const nextCanHost = req.body.canHost;
+  if (userId === req.profile.id && !nextCanHost) {
+    res.status(400).json({ error: 'You cannot revoke hosting access from your own admin account.' });
+    return;
+  }
+
+  try {
+    const { data: targetData, error: fetchErr } = await supabaseAdmin.auth.admin.getUserById(userId);
+    if (fetchErr || !targetData?.user) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const targetUser = targetData.user;
+    if (targetUser.app_metadata?.role === 'admin' && !nextCanHost) {
+      res.status(400).json({ error: 'Cannot disable hosting access for an admin account.' });
+      return;
+    }
+
+    const nextAppMetadata = {
+      ...(targetUser.app_metadata || {}),
+      can_host: nextCanHost
+    };
+
+    const { error: updateErr } = await supabaseAdmin.auth.admin.updateUserById(userId, {
+      app_metadata: nextAppMetadata
+    });
+
+    if (updateErr) {
+      res.status(500).json({ error: 'Could not update hosting access.' });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      userId,
+      canHost: nextCanHost
+    });
+  } catch {
+    res.status(500).json({ error: 'Unexpected error updating hosting access.' });
   }
 });
 
@@ -964,7 +1243,9 @@ async function hydrateSocketAuth(socket, rawToken) {
     isGuest: true,
     userId: null,
     profile: null,
-    isGloballyBanned: false
+    isGloballyBanned: false,
+    isAdmin: false,
+    canHost: false
   };
 
   const token = stripControlChars(rawToken);
@@ -984,7 +1265,9 @@ async function hydrateSocketAuth(socket, rawToken) {
       isGuest: false,
       userId: verified.profile.id,
       profile: verified.profile,
-      isGloballyBanned: verified.isGloballyBanned
+      isGloballyBanned: verified.isGloballyBanned,
+      isAdmin: isAdminUser(verified.user),
+      canHost: canUserHost(verified.user)
     };
     return socket.data.auth;
   } catch {
@@ -1059,6 +1342,17 @@ io.on('connection', (socket) => {
           ok: false,
           code: 'BANNED',
           error: 'Your account is suspended and cannot create rooms.'
+        });
+      }
+      return;
+    }
+
+    if (!auth.canHost) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          code: 'HOST_DISABLED',
+          error: "Your account doesn't have hosting access yet. Ask the admin to enable it—you can still join rooms using an invite link."
         });
       }
       return;
@@ -1288,8 +1582,8 @@ io.on('connection', (socket) => {
 
     let room = rooms.get(normalizedCode);
 
-    // If room is not currently live in memory, allow its signed-in owner to auto-open it via join link
-    if (!room && auth && !auth.isGuest && auth.userId && isSupabaseConfigured && supabaseAdmin) {
+    // If room is not currently live in memory, allow its signed-in owner (with hosting access) to auto-open it via join link
+    if (!room && auth && !auth.isGuest && auth.userId && auth.canHost && isSupabaseConfigured && supabaseAdmin) {
       const { data: savedOwned } = await supabaseAdmin
         .from('rooms')
         .select('code, owner_id')
@@ -1335,7 +1629,12 @@ io.on('connection', (socket) => {
     );
 
     const isReturningOwner = Boolean(
-      auth && !auth.isGuest && auth.userId && room.ownerId && auth.userId === room.ownerId
+      auth &&
+        !auth.isGuest &&
+        auth.userId &&
+        auth.canHost &&
+        room.ownerId &&
+        auth.userId === room.ownerId
     );
 
     const participant = {
